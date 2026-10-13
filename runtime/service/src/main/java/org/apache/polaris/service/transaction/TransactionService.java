@@ -400,10 +400,11 @@ public class TransactionService {
 
   /**
    * What the parent COMMIT publishes: every table's winning branch and frozen head, plus every
-   * attempt branch of the transaction (winners included) to drop afterwards.
+   * attempt branch of the transaction (winners included) to drop afterwards. Under READ COMMITTED a
+   * table whose main moved is rebased onto rather than refused.
    */
   public record BranchPublishPlan(
-      List<BranchOp> winners, Map<String, Set<String>> branchesByTable) {}
+      List<BranchOp> winners, Map<String, Set<String>> branchesByTable, boolean readCommitted) {}
 
   /**
    * The branch of {@code attempt}. Opaque and not guessable without the subtransaction token, yet
@@ -597,7 +598,8 @@ public class TransactionService {
             .filter(op -> op.subtxnStatus() == JdbcTransactionPersistence.SUBTXN_STATUS_STAGED)
             .filter(op -> op.opStatus() == JdbcTransactionPersistence.OP_STATUS_COMMITTED)
             .toList();
-    return new BranchPublishPlan(winners, attemptBranchesByTable(ops));
+    return new BranchPublishPlan(
+        winners, attemptBranchesByTable(ops), "READ_COMMITTED".equalsIgnoreCase(txn.isolation()));
   }
 
   /** Every attempt branch the transaction may have created, per table (for cleanup). */

@@ -324,6 +324,22 @@ public class LocalIcebergCatalog extends BaseMetastoreViewCatalog
     return TableMetadataParser.read(fileIO, metadataLocation);
   }
 
+  /**
+   * Loads {@code identifier} with a {@link FileIO} that can also write, for building new snapshots
+   * outside a commit (the READ COMMITTED rebase of a branch-staged transaction's publish). A loaded
+   * table otherwise only holds the read-scoped FileIO of its refresh; the commit itself still goes
+   * through the normal commit path, which scopes its own FileIO.
+   */
+  public Table loadTableForWrite(TableIdentifier identifier) {
+    Table table = loadTable(identifier);
+    if (!(table instanceof BaseTable baseTable
+        && baseTable.operations() instanceof BasePolarisTableOperations ops)) {
+      throw new IllegalStateException("Not a Polaris-managed Iceberg table: " + identifier);
+    }
+    ops.enableWrites();
+    return table;
+  }
+
   private void maybeRecordCommittedSnapshot(
       TableIdentifier tableIdentifier,
       String tableUuid,
@@ -2114,6 +2130,21 @@ public class LocalIcebergCatalog extends BaseMetastoreViewCatalog
         return refresh();
       }
       return currentMetadata;
+    }
+
+    /** Swaps in a FileIO scoped to read, write and list the table's current locations. */
+    void enableWrites() {
+      TableMetadata metadata = current();
+      tableFileIO =
+          loadFileIOForTableLike(
+              tableIdentifier,
+              StorageUtil.getLocationsUsedByTable(metadata),
+              CatalogUtils.findResolvedStorageEntity(resolvedEntityView, tableIdentifier),
+              new HashMap<>(metadata.properties()),
+              Set.of(
+                  PolarisStorageActions.READ,
+                  PolarisStorageActions.WRITE,
+                  PolarisStorageActions.LIST));
     }
 
     @Override

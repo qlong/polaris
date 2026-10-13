@@ -23,13 +23,12 @@ import java.util.List;
 import java.util.Map;
 import org.apache.iceberg.MetadataUpdate;
 import org.apache.iceberg.SnapshotRef;
-import org.apache.iceberg.SnapshotRefType;
 import org.apache.iceberg.Table;
-import org.apache.iceberg.UpdateRequirement;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.ImmutableTableCommit;
 import org.apache.iceberg.catalog.TableCommit;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.rest.RESTCatalog;
 
@@ -38,12 +37,16 @@ import org.apache.iceberg.rest.RESTCatalog;
  * transaction's base snapshot {@code S0}; the engine writes to it natively. Publish is ONE standard
  * REST multi-table commit that, per table, asserts {@code main == S0} and {@code branch == head},
  * fast-forwards {@code main} to the branch head, and drops the branch — so all tables land at one
- * catalog commit point or none do.
+ * catalog commit point or none do. Under READ COMMITTED a moved {@code main} is rebased onto
+ * instead (appends only; {@link BranchPublish}).
  *
  * <p>The asserts are built explicitly: {@code TableCommit.create(id, base, updated)} derives them
  * from a freshly loaded base and would assert the current {@code main}, hiding a conflict.
  */
 final class BranchStaging {
+  /** Publish attempts under READ COMMITTED, where a rebase may race another commit to main. */
+  private static final int MAX_PUBLISH_ATTEMPTS = 4;
+
   private BranchStaging() {}
 
   /**
@@ -70,41 +73,49 @@ final class BranchStaging {
   }
 
   /**
-   * Publishes every table's branch in one atomic bundle. Tables whose branch never moved (loaded
-   * for write but not written) only drop the branch.
+   * Publishes every table's branch in one atomic bundle (see {@link BranchPublish}). Tables whose
+   * branch never moved (loaded for write but not written) only drop the branch. With {@code rebase}
+   * (READ COMMITTED), a table whose {@code main} moved since {@code S0} has its appends
+   * cherry-picked onto the new {@code main}; the bundle is rebuilt and retried if {@code main}
+   * moves again meanwhile.
    *
-   * @throws org.apache.iceberg.exceptions.CommitFailedException if any table's {@code main} moved
-   *     since {@code S0}; nothing is applied
+   * @throws org.apache.iceberg.exceptions.CommitFailedException if a table's {@code main} moved and
+   *     the change cannot be rebased (or {@code rebase} is off); nothing is applied
    */
-  static void publish(Catalog catalog, String branch, Map<TableIdentifier, Long> s0ByTable) {
+  static void publish(
+      Catalog catalog, String branch, Map<TableIdentifier, Long> s0ByTable, boolean rebase) {
+    for (int attempt = 1; ; attempt++) {
+      try {
+        rest(catalog).commitTransaction(bundle(catalog, branch, s0ByTable, rebase));
+        return;
+      } catch (CommitFailedException e) {
+        if (!rebase || attempt >= MAX_PUBLISH_ATTEMPTS) {
+          throw e;
+        }
+      }
+    }
+  }
+
+  private static List<TableCommit> bundle(
+      Catalog catalog, String branch, Map<TableIdentifier, Long> s0ByTable, boolean rebase) {
     List<TableCommit> commits = new ArrayList<>();
     for (Map.Entry<TableIdentifier, Long> entry : s0ByTable.entrySet()) {
       TableIdentifier ident = entry.getKey();
-      SnapshotRef ref = catalog.loadTable(ident).refs().get(branch);
+      Table table = catalog.loadTable(ident);
+      SnapshotRef ref = table.refs().get(branch);
       if (ref == null) {
         throw new IllegalStateException("Staging branch " + branch + " missing on " + ident);
       }
-      long head = ref.snapshotId();
-      // Null S0: the table had no snapshot, so main must still not exist (null asserts absence).
-      Long s0 = entry.getValue();
-      List<UpdateRequirement> requirements = new ArrayList<>();
-      List<MetadataUpdate> updates = new ArrayList<>();
-      requirements.add(new UpdateRequirement.AssertRefSnapshotID(branch, head));
-      if (s0 == null || head != s0) {
-        requirements.add(new UpdateRequirement.AssertRefSnapshotID(SnapshotRef.MAIN_BRANCH, s0));
-        updates.add(
-            new MetadataUpdate.SetSnapshotRef(
-                SnapshotRef.MAIN_BRANCH, head, SnapshotRefType.BRANCH, null, null, null));
-      }
-      updates.add(new MetadataUpdate.RemoveSnapshotRef(branch));
+      BranchPublish.TableChange change =
+          BranchPublish.forTable(table, branch, ref.snapshotId(), entry.getValue(), rebase);
       commits.add(
           ImmutableTableCommit.builder()
               .identifier(ident)
-              .requirements(requirements)
-              .updates(updates)
+              .requirements(change.requirements())
+              .updates(change.updates())
               .build());
     }
-    rest(catalog).commitTransaction(commits);
+    return commits;
   }
 
   /** Drops the staging branch from every table in one bundle; missing branches are skipped. */

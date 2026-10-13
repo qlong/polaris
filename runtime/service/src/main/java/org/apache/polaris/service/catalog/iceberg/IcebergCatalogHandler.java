@@ -1703,6 +1703,20 @@ public abstract class IcebergCatalogHandler extends CatalogHandler implements Au
         tableIdentifier);
   }
 
+  /**
+   * The live table, for building a publish that writes new snapshots (the READ COMMITTED rebase).
+   * Authorized like {@link #authorizeRefUpdates}; the publish itself is authorized again by {@link
+   * #commitTransaction}.
+   */
+  public Table loadTableForPublish(TableIdentifier tableIdentifier) {
+    authorizeRefUpdates(tableIdentifier);
+    if (!(baseCatalog instanceof LocalIcebergCatalog icebergCatalog)) {
+      throw new BadRequestException(
+          "Multi-table transactions are only supported for native Polaris-managed catalogs");
+    }
+    return icebergCatalog.loadTableForWrite(tableIdentifier);
+  }
+
   public LoadTableResponse updateTableForStagedCreate(
       TableIdentifier tableIdentifier, UpdateTableRequest request) {
     PolarisAuthorizableOperation op = PolarisAuthorizableOperation.UPDATE_TABLE_FOR_STAGED_CREATE;

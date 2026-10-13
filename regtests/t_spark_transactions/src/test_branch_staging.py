@@ -326,10 +326,6 @@ def test_ordinary_writers_are_not_blocked_by_an_open_transaction(txn_spark, othe
     txn_spark.sql("ROLLBACK")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="P3: READ COMMITTED rebase of appends not implemented yet in branch staging",
-)
 def test_read_committed_append_survives_a_concurrent_append(txn_spark, other, t):
     txn_spark.sql("BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED")
     txn_spark.sql(f"INSERT INTO {t['orders']} VALUES (1200, 1, 1.0, 'mine')")
@@ -338,3 +334,33 @@ def test_read_committed_append_survives_a_concurrent_append(txn_spark, other, t)
 
     reader = other()
     assert count(reader, t["orders"], "order_id IN (1200, 1201)") == 2
+
+
+def test_read_committed_rebase_keeps_both_tables_atomic(txn_spark, other, t):
+    """One table needs a rebase, the other only a fast-forward: both land together."""
+    txn_spark.sql("BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED")
+    txn_spark.sql(f"INSERT INTO {t['customers']} VALUES (60, 'Mine', 'mine@example.com')")
+    txn_spark.sql(f"INSERT INTO {t['orders']} VALUES (1210, 60, 1.0, 'mine')")
+    other().sql(f"INSERT INTO {t['orders']} VALUES (1211, 2, 1.0, 'theirs')")
+    reader = other()
+    assert count(reader, t["customers"], "customer_id = 60") == 0
+    txn_spark.sql("COMMIT")
+
+    assert count(reader, t["customers"], "customer_id = 60") == 1
+    assert count(reader, t["orders"], "order_id IN (1210, 1211)") == 2
+    assert refs(reader, t["customers"]) == ["main"] and refs(reader, t["orders"]) == ["main"]
+
+
+def test_read_committed_delete_still_aborts_on_a_concurrent_append(txn_spark, other, t):
+    """Only appends are rebased: a DELETE racing a concurrent commit aborts, applying nothing."""
+    before = count(other(), t["orders"])
+    txn_spark.sql("BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED")
+    txn_spark.sql(f"INSERT INTO {t['customers']} VALUES (61, 'Mine', 'mine@example.com')")
+    txn_spark.sql(f"DELETE FROM {t['orders']} WHERE status = 'completed'")
+    other().sql(f"INSERT INTO {t['orders']} VALUES (1220, 2, 1.0, 'theirs')")
+    with pytest.raises(Exception):  # the commit must fail; the wording is not the contract
+        txn_spark.sql("COMMIT")
+
+    reader = other()
+    assert count(reader, t["orders"]) == before + 1  # only the concurrent append
+    assert count(reader, t["customers"], "customer_id = 61") == 0  # the other table too

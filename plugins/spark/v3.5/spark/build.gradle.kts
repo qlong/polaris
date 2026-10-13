@@ -300,3 +300,19 @@ publishing {
     artifact(createPolarisSparkJar)
   }
 }
+
+// BranchPublishCopyTest compares the plugin's copy of BranchPublish with the original in
+// polaris-core, which this plugin does not depend on: rerun it when the original changes.
+tasks.named<Test>("test") {
+  inputs
+    .files(
+      rootProject.file(
+        "polaris-core/src/main/java/org/apache/polaris/core/catalog/BranchPublish.java",
+      ),
+      rootProject.file(
+        "polaris-core/src/test/java/org/apache/polaris/core/catalog/BranchPublishTest.java",
+      ),
+    )
+    .withPathSensitivity(PathSensitivity.RELATIVE)
+    .withPropertyName("polarisCoreBranchPublish")
+}

@@ -1,0 +1,221 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+package org.apache.polaris.spark;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
+import org.apache.iceberg.DataFile;
+import org.apache.iceberg.DataFiles;
+import org.apache.iceberg.FileFormat;
+import org.apache.iceberg.FileScanTask;
+import org.apache.iceberg.HasTableOperations;
+import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.Schema;
+import org.apache.iceberg.Table;
+import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableOperations;
+import org.apache.iceberg.catalog.Namespace;
+import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.exceptions.CommitFailedException;
+import org.apache.iceberg.inmemory.InMemoryCatalog;
+import org.apache.iceberg.io.CloseableIterable;
+import org.apache.iceberg.types.Types;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+/**
+ * Publishing a staging branch, applied the way a catalog applies a multi-table commit (check the
+ * requirements, then apply the updates). Each test checks which data files {@code main} ends up
+ * with.
+ */
+class BranchPublishTest {
+  private static final String BRANCH = "txn_1";
+  private static final Schema SCHEMA =
+      new Schema(Types.NestedField.required(1, "id", Types.LongType.get()));
+
+  private Table table;
+
+  @BeforeEach
+  void setUp() {
+    InMemoryCatalog catalog = new InMemoryCatalog();
+    catalog.initialize("test", Map.of());
+    catalog.createNamespace(Namespace.of("ns"));
+    table =
+        catalog.createTable(TableIdentifier.of("ns", "t"), SCHEMA, PartitionSpec.unpartitioned());
+  }
+
+  @Test
+  void readCommittedRebasesItsAppendOntoAConcurrentAppend() {
+    long s0 = append("a");
+    branchAt(s0);
+    long head = appendToBranch("mine");
+    append("theirs");
+
+    publish(head, s0, true);
+
+    assertThat(mainFiles()).containsExactlyInAnyOrder("a", "mine", "theirs");
+    assertThat(table.refs()).doesNotContainKey(BRANCH);
+  }
+
+  @Test
+  void readCommittedRebasesSeveralAppendsInOrder() {
+    long s0 = append("a");
+    branchAt(s0);
+    appendToBranch("mine-1");
+    long head = appendToBranch("mine-2");
+    append("theirs");
+
+    publish(head, s0, true);
+
+    assertThat(mainFiles()).containsExactlyInAnyOrder("a", "mine-1", "mine-2", "theirs");
+  }
+
+  @Test
+  void anUnmovedMainIsFastForwardedToTheBranch() {
+    long s0 = append("a");
+    branchAt(s0);
+    long head = appendToBranch("mine");
+
+    publish(head, s0, true);
+
+    assertThat(table.currentSnapshot().snapshotId()).isEqualTo(head);
+    assertThat(mainFiles()).containsExactlyInAnyOrder("a", "mine");
+  }
+
+  @Test
+  void repeatableReadRefusesAMovedMainAndAppliesNothing() {
+    long s0 = append("a");
+    branchAt(s0);
+    long head = appendToBranch("mine");
+    append("theirs");
+
+    assertThatThrownBy(() -> publish(head, s0, false)).isInstanceOf(CommitFailedException.class);
+
+    assertThat(mainFiles()).containsExactlyInAnyOrder("a", "theirs");
+    assertThat(table.refs()).containsKey(BRANCH);
+  }
+
+  @Test
+  void aDeleteCannotBeRebasedOntoAConcurrentCommit() {
+    long s0 = append("a");
+    branchAt(s0);
+    table.newDelete().deleteFile(file("a")).toBranch(BRANCH).commit();
+    long head = table.refs().get(BRANCH).snapshotId();
+    append("theirs");
+
+    assertThatThrownBy(() -> publish(head, s0, true))
+        .isInstanceOf(CommitFailedException.class)
+        .hasMessageContaining("Cannot rebase");
+
+    assertThat(mainFiles()).containsExactlyInAnyOrder("a", "theirs");
+  }
+
+  @Test
+  void anUnwrittenBranchIsOnlyDropped() {
+    long s0 = append("a");
+    branchAt(s0);
+    append("theirs");
+
+    publish(s0, s0, false);
+
+    assertThat(mainFiles()).containsExactlyInAnyOrder("a", "theirs");
+    assertThat(table.refs()).doesNotContainKey(BRANCH);
+  }
+
+  @Test
+  void aWriteToTheBranchAfterItWasFrozenMakesThePublishFail() {
+    long s0 = append("a");
+    branchAt(s0);
+    long head = appendToBranch("mine");
+    append("theirs");
+    table.refresh();
+    BranchPublish.TableChange change = BranchPublish.forTable(table, BRANCH, head, s0, true);
+    appendToBranch("late");
+
+    assertThatThrownBy(() -> apply(change)).isInstanceOf(CommitFailedException.class);
+
+    assertThat(mainFiles()).containsExactlyInAnyOrder("a", "theirs");
+  }
+
+  @Test
+  void aTableThatWasEmptyAtTheBaseIsRebasedOntoItsFirstConcurrentCommit() {
+    // The branch of a table with no snapshot starts from an empty append.
+    table.newFastAppend().toBranch(BRANCH).commit();
+    long head = appendToBranch("mine");
+    append("theirs");
+
+    publish(head, null, true);
+
+    assertThat(mainFiles()).containsExactlyInAnyOrder("mine", "theirs");
+  }
+
+  private void publish(long head, Long base, boolean rebase) {
+    table.refresh();
+    apply(BranchPublish.forTable(table, BRANCH, head, base, rebase));
+  }
+
+  /** Applies a change as the catalog would: requirements first, then all updates at once. */
+  private void apply(BranchPublish.TableChange change) {
+    TableOperations ops = ((HasTableOperations) table).operations();
+    TableMetadata base = ops.refresh();
+    change.requirements().forEach(requirement -> requirement.validate(base));
+    TableMetadata.Builder builder = TableMetadata.buildFrom(base);
+    change.updates().forEach(update -> update.applyTo(builder));
+    ops.commit(base, builder.build());
+    table.refresh();
+  }
+
+  private long append(String name) {
+    table.newFastAppend().appendFile(file(name)).commit();
+    return table.currentSnapshot().snapshotId();
+  }
+
+  private long appendToBranch(String name) {
+    table.newFastAppend().appendFile(file(name)).toBranch(BRANCH).commit();
+    return table.refs().get(BRANCH).snapshotId();
+  }
+
+  private void branchAt(long snapshotId) {
+    table.manageSnapshots().createBranch(BRANCH, snapshotId).commit();
+  }
+
+  private static DataFile file(String name) {
+    return DataFiles.builder(PartitionSpec.unpartitioned())
+        .withPath(name)
+        .withFormat(FileFormat.PARQUET)
+        .withFileSizeInBytes(10)
+        .withRecordCount(1)
+        .build();
+  }
+
+  private Set<String> mainFiles() {
+    table.refresh();
+    Set<String> paths = new HashSet<>();
+    try (CloseableIterable<FileScanTask> tasks = table.newScan().planFiles()) {
+      tasks.forEach(task -> paths.add(task.file().location()));
+    } catch (java.io.IOException e) {
+      throw new java.io.UncheckedIOException(e);
+    }
+    return paths;
+  }
+}

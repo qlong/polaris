@@ -33,15 +33,14 @@ import java.util.Set;
 import org.apache.iceberg.MetadataUpdate;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SnapshotRef;
-import org.apache.iceberg.SnapshotRefType;
 import org.apache.iceberg.TableMetadata;
-import org.apache.iceberg.UpdateRequirement;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.rest.requests.UpdateTableRequest;
 import org.apache.iceberg.rest.responses.ErrorResponse;
 import org.apache.polaris.core.auth.PolarisPrincipal;
+import org.apache.polaris.core.catalog.BranchPublish;
 import org.apache.polaris.core.context.RealmContext;
 import org.apache.polaris.persistence.relational.jdbc.JdbcTransactionPersistence;
 import org.apache.polaris.persistence.relational.jdbc.JdbcTransactionPersistence.OperationRow;
@@ -80,6 +79,9 @@ public class TransactionCatalogAdapter
     implements PolarisCatalogTransactionApiService, CatalogAdapter {
 
   private static final Logger LOGGER = LoggerFactory.getLogger(TransactionCatalogAdapter.class);
+
+  /** Publish attempts under READ COMMITTED, where a rebase may race another commit to main. */
+  private static final int MAX_PUBLISH_ATTEMPTS = 4;
 
   private final CatalogPrefixParser prefixParser;
   private final IcebergCatalogHandlerFactory handlerFactory;
@@ -271,7 +273,7 @@ public class TransactionCatalogAdapter
       IcebergCatalogHandler handler = handlerFactory.createHandler(catalogName, principal);
       try {
         handler.listNamespaces(org.apache.iceberg.catalog.Namespace.of(), null, null);
-        publishBranches(txnService, handler, txnId, xTxnToken);
+        publishBranches(txnService, handler, catalogName, principal, txnId, xTxnToken);
       } finally {
         closeQuietly(handler);
       }
@@ -654,45 +656,60 @@ public class TransactionCatalogAdapter
 
   /**
    * Publishes every subtransaction's winning attempt in ONE atomic multi-table commit: per table,
-   * assert main is still at its base snapshot and the branch is still at the frozen head, then
-   * fast-forward main to it and drop the branch. A moved main surfaces as a serialization failure.
+   * assert the branch is still at the frozen head, move main to it and drop the branch ({@link
+   * BranchPublish}). Under REPEATABLE READ a moved main surfaces as a serialization failure; under
+   * READ COMMITTED the attempt's appends are rebased onto it, retried if main moves again.
    */
-  private static void publishBranches(
-      TransactionService txnService, IcebergCatalogHandler handler, long txnId, String txnToken)
+  private void publishBranches(
+      TransactionService txnService,
+      IcebergCatalogHandler handler,
+      String catalogName,
+      PolarisPrincipal principal,
+      long txnId,
+      String txnToken)
       throws SQLException {
     TransactionService.BranchPublishPlan plan = txnService.prepareBranchPublish(txnId, txnToken);
-    List<UpdateTableRequest> changes = new java.util.ArrayList<>();
-    for (JdbcTransactionPersistence.BranchOp op : plan.winners()) {
-      List<UpdateRequirement> requirements =
-          List.of(
-              new UpdateRequirement.AssertRefSnapshotID(op.branchName(), op.branchHeadSnapshotId()),
-              new UpdateRequirement.AssertRefSnapshotID(
-                  SnapshotRef.MAIN_BRANCH, op.baseSnapshotId()));
-      List<MetadataUpdate> updates =
-          List.of(
-              new MetadataUpdate.SetSnapshotRef(
-                  SnapshotRef.MAIN_BRANCH,
-                  op.branchHeadSnapshotId(),
-                  SnapshotRefType.BRANCH,
-                  null,
-                  null,
-                  null),
-              new MetadataUpdate.RemoveSnapshotRef(op.branchName()));
-      changes.add(UpdateTableRequest.create(parseTableId(op.tableUuid()), requirements, updates));
-    }
-    LOGGER.info("Committing txn={} (branch): publishing {} table(s)", txnId, changes.size());
-    if (changes.isEmpty()) {
+    LOGGER.info("Committing txn={} (branch): publishing {} table(s)", txnId, plan.winners().size());
+    if (plan.winners().isEmpty()) {
       return;
     }
-    try {
-      handler.commitTransaction(
-          new org.apache.iceberg.rest.requests.CommitTransactionRequest(changes));
-    } catch (CommitFailedException e) {
-      throw new TransactionService.SerializationFailureException(
-          "could not serialize access: a table changed since the transaction's snapshot ("
-              + e.getMessage()
-              + ")");
+    for (int attempt = 1; ; attempt++) {
+      try {
+        handler.commitTransaction(
+            new org.apache.iceberg.rest.requests.CommitTransactionRequest(
+                publishChanges(plan, catalogName, principal)));
+        return;
+      } catch (CommitFailedException e) {
+        if (!plan.readCommitted() || attempt >= MAX_PUBLISH_ATTEMPTS) {
+          throw new TransactionService.SerializationFailureException(
+              "could not serialize access: a table changed since the transaction's snapshot ("
+                  + e.getMessage()
+                  + ")");
+        }
+      }
     }
+  }
+
+  private List<UpdateTableRequest> publishChanges(
+      TransactionService.BranchPublishPlan plan, String catalogName, PolarisPrincipal principal) {
+    List<UpdateTableRequest> changes = new java.util.ArrayList<>();
+    for (JdbcTransactionPersistence.BranchOp op : plan.winners()) {
+      TableIdentifier tableId = parseTableId(op.tableUuid());
+      IcebergCatalogHandler tableHandler = handlerFactory.createHandler(catalogName, principal);
+      try {
+        BranchPublish.TableChange change =
+            BranchPublish.forTable(
+                tableHandler.loadTableForPublish(tableId),
+                op.branchName(),
+                op.branchHeadSnapshotId(),
+                op.baseSnapshotId(),
+                plan.readCommitted());
+        changes.add(UpdateTableRequest.create(tableId, change.requirements(), change.updates()));
+      } finally {
+        closeQuietly(tableHandler);
+      }
+    }
+    return changes;
   }
 
   /** The table's base snapshot (null: no snapshot) at {@code readPoint}, or latest if null. */

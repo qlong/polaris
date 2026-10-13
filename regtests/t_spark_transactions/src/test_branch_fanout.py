@@ -262,3 +262,22 @@ def test_a_worker_reads_other_tables_at_the_transactions_snapshot(txn_spark, t):
     assert count(worker, t["customers"], "customer_id = 20") == 0
     worker.sql("ROLLBACK SUBTRANSACTION")
     txn_spark.sql("ROLLBACK")
+
+
+def test_read_committed_worker_appends_survive_a_concurrent_append(txn_spark, t):
+    """Under READ COMMITTED the parent COMMIT rebases a worker's appends onto a concurrent commit."""
+    reader = txn_spark.new_session()
+    txn_spark.sql("BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED")
+    s_ord = create_subtxn(txn_spark, f"{t['ns']}.orders")
+    worker = txn_spark.new_session()
+    begin_worker(worker, f"{t['ns']}.orders", s_ord)
+    worker.sql(f"INSERT INTO {t['orders']} VALUES (1300, 1, 1.0, 'mine')")
+    worker.sql("COMMIT SUBTRANSACTION")
+    txn_spark.new_session().sql(f"INSERT INTO {t['orders']} VALUES (1301, 2, 1.0, 'theirs')")
+
+    txn_spark.sql("COMMIT")
+
+    assert ids(reader, t["orders"], "order_id").count(1300) == 1
+    assert count(reader, t["orders"], "order_id IN (1300, 1301)") == 2
+    assert refs(reader, t["orders"]) == ["main"]
+

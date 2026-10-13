@@ -80,7 +80,7 @@ public class TransactionCatalogAdapter
 
   private static final Logger LOGGER = LoggerFactory.getLogger(TransactionCatalogAdapter.class);
 
-  /** Publish attempts under READ COMMITTED, where a rebase may race another commit to main. */
+  /** Publish attempts, when a rebase races another commit to main. */
   private static final int MAX_PUBLISH_ATTEMPTS = 4;
 
   private final CatalogPrefixParser prefixParser;
@@ -657,8 +657,8 @@ public class TransactionCatalogAdapter
   /**
    * Publishes every subtransaction's winning attempt in ONE atomic multi-table commit: per table,
    * assert the branch is still at the frozen head, move main to it and drop the branch ({@link
-   * BranchPublish}). Under REPEATABLE READ a moved main surfaces as a serialization failure; under
-   * READ COMMITTED the attempt's appends are rebased onto it, retried if main moves again.
+   * BranchPublish}). If main moved and the attempt only appended, the appends are rebased onto it,
+   * retried if main moves again; any other change on a moved table is a serialization failure.
    */
   private void publishBranches(
       TransactionService txnService,
@@ -673,20 +673,25 @@ public class TransactionCatalogAdapter
     if (plan.winners().isEmpty()) {
       return;
     }
-    for (int attempt = 1; ; attempt++) {
-      try {
-        handler.commitTransaction(
-            new org.apache.iceberg.rest.requests.CommitTransactionRequest(
-                publishChanges(plan, catalogName, principal)));
-        return;
-      } catch (CommitFailedException e) {
-        if (!plan.readCommitted() || attempt >= MAX_PUBLISH_ATTEMPTS) {
-          throw new TransactionService.SerializationFailureException(
-              "could not serialize access: a table changed since the transaction's snapshot ("
-                  + e.getMessage()
-                  + ")");
+    try {
+      for (int attempt = 1; ; attempt++) {
+        // Building fails at once if a change cannot be rebased; only the commit race is retried.
+        List<UpdateTableRequest> changes = publishChanges(plan, catalogName, principal);
+        try {
+          handler.commitTransaction(
+              new org.apache.iceberg.rest.requests.CommitTransactionRequest(changes));
+          return;
+        } catch (CommitFailedException e) {
+          if (attempt >= MAX_PUBLISH_ATTEMPTS) {
+            throw e;
+          }
         }
       }
+    } catch (CommitFailedException e) {
+      throw new TransactionService.SerializationFailureException(
+          "could not serialize access: a table changed since the transaction's snapshot ("
+              + e.getMessage()
+              + ")");
     }
   }
 
@@ -702,8 +707,7 @@ public class TransactionCatalogAdapter
                 tableHandler.loadTableForPublish(tableId),
                 op.branchName(),
                 op.branchHeadSnapshotId(),
-                op.baseSnapshotId(),
-                plan.readCommitted());
+                op.baseSnapshotId());
         changes.add(UpdateTableRequest.create(tableId, change.requirements(), change.updates()));
       } finally {
         closeQuietly(tableHandler);

@@ -30,13 +30,11 @@ import org.apache.iceberg.MetadataUpdate;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SnapshotRef;
 import org.apache.iceberg.SnapshotRefType;
-import org.apache.iceberg.SnapshotSummary;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.Transaction;
 import org.apache.iceberg.UpdateRequirement;
 import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.ValidationException;
-import org.apache.iceberg.util.PropertyUtil;
 import org.apache.iceberg.util.SnapshotUtil;
 import org.jspecify.annotations.Nullable;
 
@@ -48,19 +46,24 @@ import org.jspecify.annotations.Nullable;
  * <ul>
  *   <li>Branch not written ({@code head == base}): only drop the branch. No write, no conflict.
  *   <li>{@code main} still at {@code base}: fast-forward {@code main} to the branch head.
- *   <li>{@code main} moved and {@code rebase} is off (REPEATABLE READ): the fast-forward still
- *       asserts {@code main == base}, so the catalog rejects it and nothing is applied.
- *   <li>{@code main} moved and {@code rebase} is on (READ COMMITTED): cherry-pick the branch's own
- *       snapshots onto the current {@code main}, as a plain Iceberg append would retry. Iceberg
- *       allows this for appends and for dynamic overwrites of untouched partitions; anything else
- *       (a DELETE, UPDATE or MERGE) fails with {@link CommitFailedException}. The cherry-picked
- *       snapshots are written as new metadata but not committed; the returned updates carry them.
+ *   <li>{@code main} moved: if every change on the branch is an append, cherry-pick the appends
+ *       onto the current {@code main}, at any isolation level. Appends add new files and touch no
+ *       existing data, so they cannot conflict with a concurrent commit (plain Iceberg retries an
+ *       append the same way). Any other change (a DELETE, UPDATE, MERGE or overwrite) fails with
+ *       {@link CommitFailedException}. The cherry-picked snapshots are written as new metadata but
+ *       not committed; the returned updates carry them.
  * </ul>
  *
  * <p>Every result asserts the branch is still at {@code head}, so a write that lands on the branch
  * after it was frozen makes the publish fail instead of slipping in.
  */
 public final class BranchPublish {
+  /**
+   * Summary property on the snapshot that only starts a branch (an empty append, or deleting data
+   * newer than an empty base). A rebase skips it: it is bookkeeping, not part of the transaction.
+   */
+  public static final String BRANCH_START_PROPERTY = "polaris.txn-branch-start";
+
   private BranchPublish() {}
 
   /** Requirements and updates for one table, ready for a multi-table commit. */
@@ -71,11 +74,9 @@ public final class BranchPublish {
    * @param branch the staging branch
    * @param head the branch head to publish (asserted)
    * @param base the snapshot the branch started from ({@code S0}); null if the table had none
-   * @param rebase whether a moved {@code main} may be rebased onto (READ COMMITTED)
-   * @throws CommitFailedException if a rebase is needed but cannot be done
+   * @throws CommitFailedException if {@code main} moved and the branch holds more than appends
    */
-  public static TableChange forTable(
-      Table table, String branch, long head, @Nullable Long base, boolean rebase) {
+  public static TableChange forTable(Table table, String branch, long head, @Nullable Long base) {
     List<UpdateRequirement> requirements = new ArrayList<>();
     List<MetadataUpdate> updates = new ArrayList<>();
     requirements.add(new UpdateRequirement.AssertRefSnapshotID(branch, head));
@@ -87,7 +88,7 @@ public final class BranchPublish {
       updates.add(new MetadataUpdate.RemoveSnapshotRef(branch));
       return new TableChange(requirements, updates);
     }
-    if (!rebase || Objects.equals(mainId, base)) {
+    if (Objects.equals(mainId, base)) {
       // Null base: the table had no snapshot, so main must still not exist (null asserts absence).
       requirements.add(new UpdateRequirement.AssertRefSnapshotID(SnapshotRef.MAIN_BRANCH, base));
       updates.add(
@@ -95,13 +96,13 @@ public final class BranchPublish {
               SnapshotRef.MAIN_BRANCH, head, SnapshotRefType.BRANCH, null, null, null));
     } else {
       requirements.add(new UpdateRequirement.AssertRefSnapshotID(SnapshotRef.MAIN_BRANCH, mainId));
-      updates.addAll(rebase(table, head, base, main));
+      updates.addAll(rebaseAppends(table, head, base, main));
     }
     updates.add(new MetadataUpdate.RemoveSnapshotRef(branch));
     return new TableChange(requirements, updates);
   }
 
-  private static List<MetadataUpdate> rebase(
+  private static List<MetadataUpdate> rebaseAppends(
       Table table, long head, @Nullable Long base, @Nullable Snapshot main) {
     if (main == null) {
       throw new CommitFailedException(
@@ -115,29 +116,28 @@ public final class BranchPublish {
     for (Snapshot s = table.snapshot(head);
         s != null && !Objects.equals(s.snapshotId(), base) && !mainHistory.contains(s.snapshotId());
         s = s.parentId() != null ? table.snapshot(s.parentId()) : null) {
-      own.add(s);
+      if (!s.summary().containsKey(BRANCH_START_PROPERTY)) {
+        own.add(s);
+      }
     }
     Collections.reverse(own);
+    for (Snapshot s : own) {
+      if (!DataOperations.APPEND.equals(s.operation())) {
+        throw new CommitFailedException(
+            "Cannot rebase %s onto a concurrent commit: the transaction's change %s is a %s, and"
+                + " only appends can be rebased",
+            table.name(), s.snapshotId(), s.operation());
+      }
+    }
     Transaction txn = table.newTransaction();
     try {
       for (Snapshot s : own) {
-        if (isEmptyAppend(s)) {
-          continue; // created only to start an empty branch
-        }
         txn.manageSnapshots().cherrypick(s.snapshotId()).commit();
       }
     } catch (ValidationException e) {
       throw new CommitFailedException(
-          e,
-          "Cannot rebase %s onto a concurrent commit (only appends can be): %s",
-          table.name(),
-          e.getMessage());
+          e, "Cannot rebase %s onto a concurrent commit: %s", table.name(), e.getMessage());
     }
     return ((BaseTransaction) txn).currentMetadata().changes();
-  }
-
-  private static boolean isEmptyAppend(Snapshot snapshot) {
-    return DataOperations.APPEND.equals(snapshot.operation())
-        && PropertyUtil.propertyAsInt(snapshot.summary(), SnapshotSummary.ADDED_FILES_PROP, 0) == 0;
   }
 }

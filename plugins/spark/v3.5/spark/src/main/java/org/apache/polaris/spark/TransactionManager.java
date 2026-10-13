@@ -194,11 +194,10 @@ public class TransactionManager {
       return;
     }
     String branch = getConf(spark, CONF_TXN_BRANCH);
-    boolean readCommitted = "READ_COMMITTED".equals(getConf(spark, CONF_PENDING_ISOLATION));
     try {
-      BranchStaging.publish(icebergCatalog, branch, tables, readCommitted);
+      BranchStaging.publish(icebergCatalog, branch, tables);
     } catch (CommitFailedException e) {
-      // A conflict that could not be rebased (any conflict under REPEATABLE READ) aborts.
+      // A conflict that could not be rebased (more than appends on a moved table) aborts.
       dropBranchesQuietly(branch, tables);
       throw new CommitFailedException(
           e, "Transaction aborted (branch %s): a table changed since it was read: %s", branch, e);

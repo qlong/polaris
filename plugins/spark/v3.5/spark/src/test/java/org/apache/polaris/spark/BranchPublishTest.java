@@ -65,27 +65,40 @@ class BranchPublishTest {
   }
 
   @Test
-  void readCommittedRebasesItsAppendOntoAConcurrentAppend() {
+  void anAppendIsRebasedOntoAConcurrentAppend() {
     long s0 = append("a");
     branchAt(s0);
     long head = appendToBranch("mine");
     append("theirs");
 
-    publish(head, s0, true);
+    publish(head, s0);
 
     assertThat(mainFiles()).containsExactlyInAnyOrder("a", "mine", "theirs");
     assertThat(table.refs()).doesNotContainKey(BRANCH);
   }
 
   @Test
-  void readCommittedRebasesSeveralAppendsInOrder() {
+  void anAppendIsRebasedOntoAConcurrentDelete() {
+    append("a");
+    long s0 = append("b");
+    branchAt(s0);
+    long head = appendToBranch("mine");
+    table.newDelete().deleteFile(file("a")).commit();
+
+    publish(head, s0);
+
+    assertThat(mainFiles()).containsExactlyInAnyOrder("b", "mine");
+  }
+
+  @Test
+  void severalAppendsAreRebasedInOrder() {
     long s0 = append("a");
     branchAt(s0);
     appendToBranch("mine-1");
     long head = appendToBranch("mine-2");
     append("theirs");
 
-    publish(head, s0, true);
+    publish(head, s0);
 
     assertThat(mainFiles()).containsExactlyInAnyOrder("a", "mine-1", "mine-2", "theirs");
   }
@@ -96,36 +109,40 @@ class BranchPublishTest {
     branchAt(s0);
     long head = appendToBranch("mine");
 
-    publish(head, s0, true);
+    publish(head, s0);
 
     assertThat(table.currentSnapshot().snapshotId()).isEqualTo(head);
     assertThat(mainFiles()).containsExactlyInAnyOrder("a", "mine");
   }
 
   @Test
-  void repeatableReadRefusesAMovedMainAndAppliesNothing() {
+  void aBranchWithAnAppendAndADeleteIsNotRebasedAndAppliesNothing() {
     long s0 = append("a");
     branchAt(s0);
-    long head = appendToBranch("mine");
+    appendToBranch("mine");
+    table.newDelete().deleteFile(file("a")).toBranch(BRANCH).commit();
+    long head = table.refs().get(BRANCH).snapshotId();
     append("theirs");
 
-    assertThatThrownBy(() -> publish(head, s0, false)).isInstanceOf(CommitFailedException.class);
+    assertThatThrownBy(() -> publish(head, s0))
+        .isInstanceOf(CommitFailedException.class)
+        .hasMessageContaining("only appends");
 
     assertThat(mainFiles()).containsExactlyInAnyOrder("a", "theirs");
     assertThat(table.refs()).containsKey(BRANCH);
   }
 
   @Test
-  void aDeleteCannotBeRebasedOntoAConcurrentCommit() {
+  void aDeleteIsNotRebasedOntoAConcurrentCommit() {
     long s0 = append("a");
     branchAt(s0);
     table.newDelete().deleteFile(file("a")).toBranch(BRANCH).commit();
     long head = table.refs().get(BRANCH).snapshotId();
     append("theirs");
 
-    assertThatThrownBy(() -> publish(head, s0, true))
+    assertThatThrownBy(() -> publish(head, s0))
         .isInstanceOf(CommitFailedException.class)
-        .hasMessageContaining("Cannot rebase");
+        .hasMessageContaining("only appends");
 
     assertThat(mainFiles()).containsExactlyInAnyOrder("a", "theirs");
   }
@@ -136,7 +153,7 @@ class BranchPublishTest {
     branchAt(s0);
     append("theirs");
 
-    publish(s0, s0, false);
+    publish(s0, s0);
 
     assertThat(mainFiles()).containsExactlyInAnyOrder("a", "theirs");
     assertThat(table.refs()).doesNotContainKey(BRANCH);
@@ -149,7 +166,7 @@ class BranchPublishTest {
     long head = appendToBranch("mine");
     append("theirs");
     table.refresh();
-    BranchPublish.TableChange change = BranchPublish.forTable(table, BRANCH, head, s0, true);
+    BranchPublish.TableChange change = BranchPublish.forTable(table, BRANCH, head, s0);
     appendToBranch("late");
 
     assertThatThrownBy(() -> apply(change)).isInstanceOf(CommitFailedException.class);
@@ -159,19 +176,43 @@ class BranchPublishTest {
 
   @Test
   void aTableThatWasEmptyAtTheBaseIsRebasedOntoItsFirstConcurrentCommit() {
-    // The branch of a table with no snapshot starts from an empty append.
-    table.newFastAppend().toBranch(BRANCH).commit();
+    // The branch of a table with no snapshot starts from a marked empty append.
+    table
+        .newFastAppend()
+        .set(BranchPublish.BRANCH_START_PROPERTY, "true")
+        .toBranch(BRANCH)
+        .commit();
     long head = appendToBranch("mine");
     append("theirs");
 
-    publish(head, null, true);
+    publish(head, null);
 
     assertThat(mainFiles()).containsExactlyInAnyOrder("mine", "theirs");
   }
 
-  private void publish(long head, Long base, boolean rebase) {
+  @Test
+  void aTableThatGotDataAfterAnEmptyBaseIsRebasedWithoutItsStartingDelete() {
+    // Empty at the read point, but data arrived before the branch was created: the branch starts
+    // from that data and deletes it (marked), so the transaction sees an empty table.
+    append("early");
+    branchAt(table.currentSnapshot().snapshotId());
+    table
+        .newDelete()
+        .deleteFile(file("early"))
+        .set(BranchPublish.BRANCH_START_PROPERTY, "true")
+        .toBranch(BRANCH)
+        .commit();
+    long head = appendToBranch("mine");
+    append("theirs");
+
+    publish(head, null);
+
+    assertThat(mainFiles()).containsExactlyInAnyOrder("early", "mine", "theirs");
+  }
+
+  private void publish(long head, Long base) {
     table.refresh();
-    apply(BranchPublish.forTable(table, BRANCH, head, base, rebase));
+    apply(BranchPublish.forTable(table, BRANCH, head, base));
   }
 
   /** Applies a change as the catalog would: requirements first, then all updates at once. */

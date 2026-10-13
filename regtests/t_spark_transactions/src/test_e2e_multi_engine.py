@@ -26,7 +26,7 @@ This suite ties together the three layers that the other suites test in isolatio
 
 Scenarios:
   TestThreeTableAtomicity       — 3-table atomic commit / partial rollback
-  TestOCCConflict               — concurrent writers → Iceberg OCC conflict
+  TestOCCConflict               — destructive write vs concurrent commit → conflict
   TestReadCommittedWithWrites   — READ COMMITTED subtxn write visible / rolled-back
   TestSubtransactionErrorPaths  — double-commit, wrong-token (REST, precise control)
   TestEndToEndSparkAndTrino     — Trino reads a consistent view while Spark writes
@@ -345,9 +345,12 @@ class TestThreeTableAtomicity:
 
 
 class TestOCCConflict:
-    """Two independent Spark transactions writing the same table → OCC conflict."""
+    """A transaction's destructive write vs a concurrent commit to the same table → conflict.
 
-    def test_concurrent_inserts_occ_conflict(self, txn_spark, test_ns, catalog_name):
+    (Two appends don't conflict: the transaction's append is rebased onto the other one.)
+    """
+
+    def test_concurrent_overwrite_occ_conflict(self, txn_spark, test_ns, catalog_name):
         ns = test_ns["ns"]
         cat = catalog_name
         fq_orders = f"{cat}.{ns}.orders"
@@ -361,11 +364,11 @@ class TestOCCConflict:
         sess_b = txn_spark.new_session()
         sess_b.sql(f"INSERT INTO {fq_orders} VALUES (9101, 9, 11.00, 'b')")
 
-        # Session A now tries to write + commit; its pinned view is stale so the
-        # commit must fail (Iceberg OCC detects the concurrent pointer swap).
+        # Session A now overwrites the table and commits; its pinned view is stale, and an
+        # overwrite (unlike an append) cannot be rebased, so the commit must fail.
         a_commit_failed = False
         try:
-            txn_spark.sql(f"INSERT INTO {fq_orders} VALUES (9102, 9, 22.00, 'a')")
+            txn_spark.sql(f"INSERT OVERWRITE {fq_orders} VALUES (9102, 9, 22.00, 'a')")
             txn_spark.sql("COMMIT")
         except Exception as exc:
             a_commit_failed = True

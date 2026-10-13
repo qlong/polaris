@@ -37,14 +37,14 @@ import org.apache.iceberg.rest.RESTCatalog;
  * transaction's base snapshot {@code S0}; the engine writes to it natively. Publish is ONE standard
  * REST multi-table commit that, per table, asserts {@code main == S0} and {@code branch == head},
  * fast-forwards {@code main} to the branch head, and drops the branch — so all tables land at one
- * catalog commit point or none do. Under READ COMMITTED a moved {@code main} is rebased onto
- * instead (appends only; {@link BranchPublish}).
+ * catalog commit point or none do. If {@code main} moved and the transaction only appended, the
+ * appends are rebased onto it instead ({@link BranchPublish}).
  *
  * <p>The asserts are built explicitly: {@code TableCommit.create(id, base, updated)} derives them
  * from a freshly loaded base and would assert the current {@code main}, hiding a conflict.
  */
 final class BranchStaging {
-  /** Publish attempts under READ COMMITTED, where a rebase may race another commit to main. */
+  /** Publish attempts, when a rebase races another commit to main. */
   private static final int MAX_PUBLISH_ATTEMPTS = 4;
 
   private BranchStaging() {}
@@ -58,38 +58,50 @@ final class BranchStaging {
    *   <li>table still has no snapshot: an empty append creates the branch;
    *   <li>table gained data since (a concurrent writer): branch from the current snapshot, then
    *       delete everything on the branch, so the transaction does not see data newer than its
-   *       base. Publish then fails its "main must not exist" check, as it should.
+   *       base.
    * </ul>
+   *
+   * <p>Both snapshots carry {@link BranchPublish#BRANCH_START_PROPERTY}, so a publish that rebases
+   * the transaction's appends onto {@code main} skips them.
    */
   static void createBranch(Table table, String branch, Long s0) {
     if (s0 != null) {
       table.manageSnapshots().createBranch(branch, s0).commit();
     } else if (table.currentSnapshot() == null) {
-      table.newFastAppend().toBranch(branch).commit();
+      table
+          .newFastAppend()
+          .set(BranchPublish.BRANCH_START_PROPERTY, "true")
+          .toBranch(branch)
+          .commit();
     } else {
       table.manageSnapshots().createBranch(branch, table.currentSnapshot().snapshotId()).commit();
-      table.newDelete().deleteFromRowFilter(Expressions.alwaysTrue()).toBranch(branch).commit();
+      table
+          .newDelete()
+          .deleteFromRowFilter(Expressions.alwaysTrue())
+          .set(BranchPublish.BRANCH_START_PROPERTY, "true")
+          .toBranch(branch)
+          .commit();
     }
   }
 
   /**
    * Publishes every table's branch in one atomic bundle (see {@link BranchPublish}). Tables whose
-   * branch never moved (loaded for write but not written) only drop the branch. With {@code rebase}
-   * (READ COMMITTED), a table whose {@code main} moved since {@code S0} has its appends
-   * cherry-picked onto the new {@code main}; the bundle is rebuilt and retried if {@code main}
-   * moves again meanwhile.
+   * branch never moved (loaded for write but not written) only drop the branch. A table whose
+   * {@code main} moved since {@code S0} has its appends cherry-picked onto the new {@code main}; if
+   * {@code main} moves again before the bundle lands, it is rebuilt and retried.
    *
    * @throws org.apache.iceberg.exceptions.CommitFailedException if a table's {@code main} moved and
-   *     the change cannot be rebased (or {@code rebase} is off); nothing is applied
+   *     the transaction changed it with more than appends; nothing is applied
    */
-  static void publish(
-      Catalog catalog, String branch, Map<TableIdentifier, Long> s0ByTable, boolean rebase) {
+  static void publish(Catalog catalog, String branch, Map<TableIdentifier, Long> s0ByTable) {
     for (int attempt = 1; ; attempt++) {
+      // Building fails at once if a change cannot be rebased; only the commit race is retried.
+      List<TableCommit> commits = bundle(catalog, branch, s0ByTable);
       try {
-        rest(catalog).commitTransaction(bundle(catalog, branch, s0ByTable, rebase));
+        rest(catalog).commitTransaction(commits);
         return;
       } catch (CommitFailedException e) {
-        if (!rebase || attempt >= MAX_PUBLISH_ATTEMPTS) {
+        if (attempt >= MAX_PUBLISH_ATTEMPTS) {
           throw e;
         }
       }
@@ -97,7 +109,7 @@ final class BranchStaging {
   }
 
   private static List<TableCommit> bundle(
-      Catalog catalog, String branch, Map<TableIdentifier, Long> s0ByTable, boolean rebase) {
+      Catalog catalog, String branch, Map<TableIdentifier, Long> s0ByTable) {
     List<TableCommit> commits = new ArrayList<>();
     for (Map.Entry<TableIdentifier, Long> entry : s0ByTable.entrySet()) {
       TableIdentifier ident = entry.getKey();
@@ -107,7 +119,7 @@ final class BranchStaging {
         throw new IllegalStateException("Staging branch " + branch + " missing on " + ident);
       }
       BranchPublish.TableChange change =
-          BranchPublish.forTable(table, branch, ref.snapshotId(), entry.getValue(), rebase);
+          BranchPublish.forTable(table, branch, ref.snapshotId(), entry.getValue());
       commits.add(
           ImmutableTableCommit.builder()
               .identifier(ident)

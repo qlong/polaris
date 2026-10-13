@@ -326,8 +326,8 @@ public class LocalIcebergCatalog extends BaseMetastoreViewCatalog
 
   /**
    * Loads {@code identifier} with a {@link FileIO} that can also write, for building new snapshots
-   * outside a commit (the READ COMMITTED rebase of a branch-staged transaction's publish). A loaded
-   * table otherwise only holds the read-scoped FileIO of its refresh; the commit itself still goes
+   * outside a commit (rebasing a branch-staged transaction's appends at publish). A loaded table
+   * otherwise only holds the read-scoped FileIO of its refresh; the commit itself still goes
    * through the normal commit path, which scopes its own FileIO.
    */
   public Table loadTableForWrite(TableIdentifier identifier) {

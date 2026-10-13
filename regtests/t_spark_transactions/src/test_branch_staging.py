@@ -110,13 +110,15 @@ def test_conflict_aborts_the_whole_transaction_and_keeps_the_other_writers_chang
     count(txn_spark, t["customers"])  # establishes the transaction's read point
     writer.sql(f"INSERT INTO {t['customers']} VALUES (50, 'Other', 'other@example.com')")
 
-    txn_spark.sql(f"INSERT INTO {t['customers']} VALUES (51, 'Mine', 'mine@example.com')")
-    txn_spark.sql(f"INSERT INTO {t['orders']} VALUES (1051, 51, 10.0, 'pending')")
+    # An UPDATE rewrites existing data, so unlike an append it cannot be rebased onto the
+    # concurrent commit.
+    txn_spark.sql(f"UPDATE {t['customers']} SET email = 'mine@example.com' WHERE customer_id = 1")
+    txn_spark.sql(f"INSERT INTO {t['orders']} VALUES (1051, 1, 10.0, 'pending')")
     with pytest.raises(Exception):  # the commit must fail; the wording is not the contract
         txn_spark.sql("COMMIT")
 
     reader = other()
-    assert count(reader, t["customers"], "customer_id = 51") == 0
+    assert count(reader, t["customers"], "email = 'mine@example.com'") == 0
     assert count(reader, t["orders"], "order_id = 1051") == 0  # the untouched-by-others table too
     assert count(reader, t["customers"], "customer_id = 50") == 1
     # A new transaction can start and commit normally afterwards.
@@ -191,7 +193,7 @@ def test_first_write_into_an_empty_table_is_atomic_with_the_rest(
     assert count(reader, t["customers"], "customer_id = 4") == 1
 
 
-def test_repeatable_read_conflict_on_a_table_that_was_empty_at_the_read_point(
+def test_repeatable_read_append_into_a_table_empty_at_the_read_point_survives_a_concurrent_one(
     txn_spark, other, t, empty_table
 ):
     writer = other()
@@ -201,10 +203,9 @@ def test_repeatable_read_conflict_on_a_table_that_was_empty_at_the_read_point(
 
     txn_spark.sql(f"INSERT INTO {empty_table} VALUES (2, 'mine')")
     assert rows(txn_spark, empty_table, "event_id") == [(2,)]  # still the empty-table view + own write
-    with pytest.raises(Exception):  # the commit must fail; the wording is not the contract
-        txn_spark.sql("COMMIT")
+    txn_spark.sql("COMMIT")  # an append: rebased onto the concurrent first write
 
-    assert rows(other(), empty_table, "event_id") == [(1,)]
+    assert rows(other(), empty_table, "event_id") == [(1,), (2,)]
 
 
 def test_a_missing_table_inside_a_transaction_is_reported_as_not_found(
@@ -326,8 +327,11 @@ def test_ordinary_writers_are_not_blocked_by_an_open_transaction(txn_spark, othe
     txn_spark.sql("ROLLBACK")
 
 
-def test_read_committed_append_survives_a_concurrent_append(txn_spark, other, t):
-    txn_spark.sql("BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED")
+@pytest.mark.parametrize("isolation", ["REPEATABLE READ", "READ COMMITTED"])
+def test_an_append_survives_a_concurrent_append(txn_spark, other, t, isolation):
+    """Appends add new files and touch no existing data, so they are rebased at any level."""
+    txn_spark.sql(f"BEGIN TRANSACTION ISOLATION LEVEL {isolation}")
+    count(txn_spark, t["orders"])  # under REPEATABLE READ, fixes the read point before the append
     txn_spark.sql(f"INSERT INTO {t['orders']} VALUES (1200, 1, 1.0, 'mine')")
     other().sql(f"INSERT INTO {t['orders']} VALUES (1201, 2, 1.0, 'theirs')")
     txn_spark.sql("COMMIT")
@@ -336,9 +340,10 @@ def test_read_committed_append_survives_a_concurrent_append(txn_spark, other, t)
     assert count(reader, t["orders"], "order_id IN (1200, 1201)") == 2
 
 
-def test_read_committed_rebase_keeps_both_tables_atomic(txn_spark, other, t):
+@pytest.mark.parametrize("isolation", ["REPEATABLE READ", "READ COMMITTED"])
+def test_a_rebase_keeps_both_tables_atomic(txn_spark, other, t, isolation):
     """One table needs a rebase, the other only a fast-forward: both land together."""
-    txn_spark.sql("BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED")
+    txn_spark.sql(f"BEGIN TRANSACTION ISOLATION LEVEL {isolation}")
     txn_spark.sql(f"INSERT INTO {t['customers']} VALUES (60, 'Mine', 'mine@example.com')")
     txn_spark.sql(f"INSERT INTO {t['orders']} VALUES (1210, 60, 1.0, 'mine')")
     other().sql(f"INSERT INTO {t['orders']} VALUES (1211, 2, 1.0, 'theirs')")
@@ -351,10 +356,11 @@ def test_read_committed_rebase_keeps_both_tables_atomic(txn_spark, other, t):
     assert refs(reader, t["customers"]) == ["main"] and refs(reader, t["orders"]) == ["main"]
 
 
-def test_read_committed_delete_still_aborts_on_a_concurrent_append(txn_spark, other, t):
+@pytest.mark.parametrize("isolation", ["REPEATABLE READ", "READ COMMITTED"])
+def test_a_delete_still_aborts_on_a_concurrent_append(txn_spark, other, t, isolation):
     """Only appends are rebased: a DELETE racing a concurrent commit aborts, applying nothing."""
     before = count(other(), t["orders"])
-    txn_spark.sql("BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED")
+    txn_spark.sql(f"BEGIN TRANSACTION ISOLATION LEVEL {isolation}")
     txn_spark.sql(f"INSERT INTO {t['customers']} VALUES (61, 'Mine', 'mine@example.com')")
     txn_spark.sql(f"DELETE FROM {t['orders']} WHERE status = 'completed'")
     other().sql(f"INSERT INTO {t['orders']} VALUES (1220, 2, 1.0, 'theirs')")
@@ -364,3 +370,19 @@ def test_read_committed_delete_still_aborts_on_a_concurrent_append(txn_spark, ot
     reader = other()
     assert count(reader, t["orders"]) == before + 1  # only the concurrent append
     assert count(reader, t["customers"], "customer_id = 61") == 0  # the other table too
+
+
+@pytest.mark.parametrize("isolation", ["REPEATABLE READ", "READ COMMITTED"])
+def test_an_append_survives_a_concurrent_delete(txn_spark, other, t, isolation):
+    """The append is rebased onto the delete: the deleted rows stay gone, the new row lands."""
+    txn_spark.sql(f"BEGIN TRANSACTION ISOLATION LEVEL {isolation}")
+    count(txn_spark, t["orders"])  # under REPEATABLE READ, fixes the read point before the delete
+    txn_spark.sql(f"INSERT INTO {t['orders']} VALUES (1230, 1, 1.0, 'mine')")
+    other().sql(f"DELETE FROM {t['orders']} WHERE status = 'completed'")
+    txn_spark.sql("COMMIT")
+
+    reader = other()
+    assert count(reader, t["orders"], "status = 'completed'") == 0
+    assert count(reader, t["orders"], "order_id = 1230") == 1
+    assert refs(reader, t["orders"]) == ["main"]
+

@@ -1704,8 +1704,8 @@ public abstract class IcebergCatalogHandler extends CatalogHandler implements Au
   }
 
   /**
-   * The live table, for building a publish that writes new snapshots (the READ COMMITTED rebase).
-   * Authorized like {@link #authorizeRefUpdates}; the publish itself is authorized again by {@link
+   * The live table, for building a publish that writes new snapshots (rebasing appends). Authorized
+   * like {@link #authorizeRefUpdates}; the publish itself is authorized again by {@link
    * #commitTransaction}.
    */
   public Table loadTableForPublish(TableIdentifier tableIdentifier) {

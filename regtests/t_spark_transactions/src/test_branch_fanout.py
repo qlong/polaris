@@ -264,10 +264,11 @@ def test_a_worker_reads_other_tables_at_the_transactions_snapshot(txn_spark, t):
     txn_spark.sql("ROLLBACK")
 
 
-def test_read_committed_worker_appends_survive_a_concurrent_append(txn_spark, t):
-    """Under READ COMMITTED the parent COMMIT rebases a worker's appends onto a concurrent commit."""
+@pytest.mark.parametrize("isolation", ["REPEATABLE READ", "READ COMMITTED"])
+def test_worker_appends_survive_a_concurrent_append(txn_spark, t, isolation):
+    """The parent COMMIT rebases a worker's appends onto a concurrent commit, at any level."""
     reader = txn_spark.new_session()
-    txn_spark.sql("BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED")
+    txn_spark.sql(f"BEGIN TRANSACTION ISOLATION LEVEL {isolation}")
     s_ord = create_subtxn(txn_spark, f"{t['ns']}.orders")
     worker = txn_spark.new_session()
     begin_worker(worker, f"{t['ns']}.orders", s_ord)
@@ -280,4 +281,30 @@ def test_read_committed_worker_appends_survive_a_concurrent_append(txn_spark, t)
     assert ids(reader, t["orders"], "order_id").count(1300) == 1
     assert count(reader, t["orders"], "order_id IN (1300, 1301)") == 2
     assert refs(reader, t["orders"]) == ["main"]
+
+
+def test_a_worker_append_with_a_delete_on_a_moved_table_aborts_the_whole_commit(txn_spark, t):
+    """Only appends are rebased: a worker that also deleted makes the parent COMMIT fail, with
+    nothing applied to any table."""
+    reader = txn_spark.new_session()
+    before = ids(reader, t["orders"], "order_id")
+    txn_spark.sql("BEGIN TRANSACTION")
+    s_ord = create_subtxn(txn_spark, f"{t['ns']}.orders")
+    s_cust = create_subtxn(txn_spark, f"{t['ns']}.customers")
+    worker_o, worker_c = txn_spark.new_session(), txn_spark.new_session()
+    begin_worker(worker_o, f"{t['ns']}.orders", s_ord)
+    worker_o.sql(f"INSERT INTO {t['orders']} VALUES (1310, 1, 1.0, 'mine')")
+    worker_o.sql(f"DELETE FROM {t['orders']} WHERE status = 'completed'")
+    worker_o.sql("COMMIT SUBTRANSACTION")
+    begin_worker(worker_c, f"{t['ns']}.customers", s_cust)
+    worker_c.sql(f"INSERT INTO {t['customers']} VALUES (31, 'Mine', 'mine@example.com')")
+    worker_c.sql("COMMIT SUBTRANSACTION")
+    txn_spark.new_session().sql(f"INSERT INTO {t['orders']} VALUES (1311, 2, 1.0, 'theirs')")
+
+    with pytest.raises(Exception):  # the commit must fail; the wording is not the contract
+        txn_spark.sql("COMMIT")
+
+    assert ids(reader, t["orders"], "order_id") == sorted(before + [1311])  # only the concurrent row
+    assert count(reader, t["customers"], "customer_id = 31") == 0  # the other table too
+    assert refs(reader, t["orders"]) == ["main"] and refs(reader, t["customers"]) == ["main"]
 

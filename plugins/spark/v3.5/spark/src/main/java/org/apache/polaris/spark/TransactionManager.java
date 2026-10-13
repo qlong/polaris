@@ -93,6 +93,8 @@ public class TransactionManager {
   // base snapshot S0 is under branchS0ConfKey.
   static final String CONF_TXN_BRANCH = "spark.sql.catalog.%s.active_txn_branch";
   static final String CONF_BRANCH_TABLES = "spark.sql.catalog.%s.active_branch_tables";
+  // Savepoints, oldest first: names, and per name the branch head of each table at that point.
+  static final String CONF_SAVEPOINTS = "spark.sql.catalog.%s.active_savepoints";
   private static final String NO_SNAPSHOT = "none";
 
   static final String DEFAULT_ISOLATION = "REPEATABLE_READ";
@@ -719,6 +721,140 @@ public class TransactionManager {
   }
 
   // -------------------------------------------------------------------------
+  // Savepoints
+  // -------------------------------------------------------------------------
+  //
+  // A savepoint is the branch head of each table the transaction has written, at that point.
+  // ROLLBACK TO SAVEPOINT moves the branches back (one atomic multi-table commit); no server call
+  // is involved. In a single-session transaction a table first written after the savepoint loses
+  // its branch; in a fan-out worker every table of the subtransaction has its attempt branch from
+  // BEGIN SUBTRANSACTION on, so it is only reset. COMMIT, ROLLBACK and the end of a worker's
+  // attempt discard all savepoints. Semantics follow SQL / PostgreSQL: reusing a name replaces the
+  // savepoint, ROLLBACK TO keeps it and discards later ones, RELEASE discards it and later ones.
+
+  /** SAVEPOINT {@code name}. */
+  public void savepoint(SparkSession spark, String name) {
+    Map<TableIdentifier, Long> heads = new LinkedHashMap<>();
+    String branch = savepointBranch(spark);
+    for (TableIdentifier table : savepointTables(spark)) {
+      heads.put(table, BranchStaging.head(icebergCatalog, table, branch));
+    }
+    List<String> names = new ArrayList<>(savepointNames(spark));
+    if (names.remove(name)) {
+      spark.conf().unset(savepointConfKey(name));
+    }
+    names.add(name);
+    List<String> entries = new ArrayList<>();
+    heads.forEach((table, head) -> entries.add(identToKey(table) + "=" + head));
+    spark.conf().set(savepointConfKey(name), String.join(",", entries));
+    setConf(spark, CONF_SAVEPOINTS, String.join(",", names));
+    System.out.println("Savepoint created: " + name);
+  }
+
+  /** ROLLBACK TO SAVEPOINT {@code name}: undoes every write made after it; keeps the savepoint. */
+  public void rollbackToSavepoint(SparkSession spark, String name) {
+    List<String> names = savepointNames(spark);
+    int index = requireSavepoint(spark, names, name);
+    String branch = savepointBranch(spark);
+    Map<TableIdentifier, Long> saved = savedHeads(spark, name);
+    List<TableIdentifier> drop = new ArrayList<>();
+    for (TableIdentifier table : savepointTables(spark)) {
+      if (!saved.containsKey(table)) {
+        drop.add(table); // single session only: first written after the savepoint
+      }
+    }
+    BranchStaging.reset(icebergCatalog, branch, saved, drop);
+    drop.forEach(table -> forgetBranchTable(spark, table));
+    discardSavepoints(spark, names, index + 1);
+    System.out.println("Rolled back to savepoint: " + name);
+  }
+
+  /** RELEASE SAVEPOINT {@code name}: forgets it and every later savepoint; no data changes. */
+  public void releaseSavepoint(SparkSession spark, String name) {
+    List<String> names = savepointNames(spark);
+    discardSavepoints(spark, names, requireSavepoint(spark, names, name));
+    System.out.println("Savepoint released: " + name);
+  }
+
+  /** The branch savepoints apply to; throws outside a transaction that writes. */
+  private String savepointBranch(SparkSession spark) {
+    if (isWorkerMode(spark)) {
+      return getConf(spark, CONF_WORKER_BRANCH);
+    }
+    if (isBranchFanOut(spark)) {
+      throw new IllegalStateException(
+          "Savepoints are not supported on the coordinator of a fan-out transaction: it writes no"
+              + " data. Take savepoints in the subtransaction's worker session.");
+    }
+    if (!isBranchMode(spark)) {
+      throw new IllegalStateException(
+          "Savepoints require a read-write transaction. BEGIN TRANSACTION first.");
+    }
+    return txnBranch(spark);
+  }
+
+  /** The tables with a branch in this transaction (a worker: every table it owns). */
+  private List<TableIdentifier> savepointTables(SparkSession spark) {
+    if (isWorkerMode(spark)) {
+      List<TableIdentifier> tables = new ArrayList<>();
+      getWorkerTables(spark).forEach(key -> tables.add(TableIdentifier.parse(key)));
+      return tables;
+    }
+    return new ArrayList<>(branchTables(spark).keySet());
+  }
+
+  private List<String> savepointNames(SparkSession spark) {
+    String namesStr = getConf(spark, CONF_SAVEPOINTS);
+    return namesStr == null || namesStr.isEmpty()
+        ? Collections.emptyList()
+        : Arrays.asList(namesStr.split(","));
+  }
+
+  private int requireSavepoint(SparkSession spark, List<String> names, String name) {
+    savepointBranch(spark); // same errors outside a writing transaction
+    int index = names.indexOf(name);
+    if (index < 0) {
+      throw new IllegalStateException("Savepoint not found: " + name);
+    }
+    return index;
+  }
+
+  private Map<TableIdentifier, Long> savedHeads(SparkSession spark, String name) {
+    Map<TableIdentifier, Long> heads = new LinkedHashMap<>();
+    String entries = spark.conf().getOption(savepointConfKey(name)).getOrElse(() -> "");
+    if (!entries.isEmpty()) {
+      for (String entry : entries.split(",")) {
+        int eq = entry.lastIndexOf('=');
+        heads.put(
+            TableIdentifier.parse(entry.substring(0, eq)), Long.valueOf(entry.substring(eq + 1)));
+      }
+    }
+    return heads;
+  }
+
+  /** Discards the savepoints from position {@code from} on. */
+  private void discardSavepoints(SparkSession spark, List<String> names, int from) {
+    for (String name : names.subList(from, names.size())) {
+      spark.conf().unset(savepointConfKey(name));
+    }
+    setConf(spark, CONF_SAVEPOINTS, String.join(",", names.subList(0, from)));
+  }
+
+  /** Removes a table whose staging branch was dropped from the transaction's branch tables. */
+  private void forgetBranchTable(SparkSession spark, TableIdentifier table) {
+    String tableKey = identToKey(table);
+    List<String> keys =
+        new ArrayList<>(Arrays.asList(getConf(spark, CONF_BRANCH_TABLES).split(",")));
+    keys.remove(tableKey);
+    spark.conf().unset(branchS0ConfKey(tableKey));
+    setConf(spark, CONF_BRANCH_TABLES, String.join(",", keys));
+  }
+
+  private String savepointConfKey(String name) {
+    return "spark.sql.catalog." + catalogName + ".active_savepoint." + name;
+  }
+
+  // -------------------------------------------------------------------------
   // Session conf helpers
   // -------------------------------------------------------------------------
 
@@ -745,6 +881,8 @@ public class TransactionManager {
   }
 
   private void clearConf(SparkSession spark) {
+    discardSavepoints(spark, savepointNames(spark), 0);
+    spark.conf().unset(confKey(CONF_SAVEPOINTS));
     String branchTablesStr = getConf(spark, CONF_BRANCH_TABLES);
     if (branchTablesStr != null && !branchTablesStr.isEmpty()) {
       for (String tableKey : branchTablesStr.split(",")) {

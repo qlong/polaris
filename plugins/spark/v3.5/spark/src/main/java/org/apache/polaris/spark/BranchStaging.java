@@ -23,7 +23,9 @@ import java.util.List;
 import java.util.Map;
 import org.apache.iceberg.MetadataUpdate;
 import org.apache.iceberg.SnapshotRef;
+import org.apache.iceberg.SnapshotRefType;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.UpdateRequirement;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.ImmutableTableCommit;
 import org.apache.iceberg.catalog.TableCommit;
@@ -128,6 +130,54 @@ final class BranchStaging {
               .build());
     }
     return commits;
+  }
+
+  /**
+   * Rolls {@code branch} back in one atomic bundle (ROLLBACK TO SAVEPOINT): each table in {@code
+   * resetTo} has its branch moved back to the given snapshot, and each table in {@code drop} loses
+   * the branch. Every change asserts the branch is still at the head just read, so a concurrent
+   * write to it fails the rollback instead of being lost silently.
+   */
+  static void reset(
+      Catalog catalog,
+      String branch,
+      Map<TableIdentifier, Long> resetTo,
+      Iterable<TableIdentifier> drop) {
+    List<TableCommit> commits = new ArrayList<>();
+    for (Map.Entry<TableIdentifier, Long> entry : resetTo.entrySet()) {
+      long head = head(catalog, entry.getKey(), branch);
+      if (head != entry.getValue()) {
+        commits.add(
+            ImmutableTableCommit.builder()
+                .identifier(entry.getKey())
+                .addRequirements(new UpdateRequirement.AssertRefSnapshotID(branch, head))
+                .addUpdates(
+                    new MetadataUpdate.SetSnapshotRef(
+                        branch, entry.getValue(), SnapshotRefType.BRANCH, null, null, null))
+                .build());
+      }
+    }
+    for (TableIdentifier ident : drop) {
+      commits.add(
+          ImmutableTableCommit.builder()
+              .identifier(ident)
+              .addRequirements(
+                  new UpdateRequirement.AssertRefSnapshotID(branch, head(catalog, ident, branch)))
+              .addUpdates(new MetadataUpdate.RemoveSnapshotRef(branch))
+              .build());
+    }
+    if (!commits.isEmpty()) {
+      rest(catalog).commitTransaction(commits);
+    }
+  }
+
+  /** The current head of {@code branch} on {@code ident}. */
+  static long head(Catalog catalog, TableIdentifier ident, String branch) {
+    SnapshotRef ref = catalog.loadTable(ident).refs().get(branch);
+    if (ref == null) {
+      throw new IllegalStateException("Staging branch " + branch + " missing on " + ident);
+    }
+    return ref.snapshotId();
   }
 
   /** Drops the staging branch from every table in one bundle; missing branches are skipped. */

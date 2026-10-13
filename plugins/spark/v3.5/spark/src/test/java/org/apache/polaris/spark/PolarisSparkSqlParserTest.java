@@ -460,6 +460,63 @@ public class PolarisSparkSqlParserTest {
   }
 
   // -------------------------------------------------------------------------
+  // SAVEPOINT / ROLLBACK TO [SAVEPOINT] / RELEASE [SAVEPOINT]
+  // -------------------------------------------------------------------------
+
+  @ParameterizedTest
+  @ValueSource(strings = {"SAVEPOINT before_load", "savepoint Before_Load;"})
+  public void testSavepointCallsTxnManagerWithAnUpperCaseName(String sql) throws Exception {
+    try (org.mockito.MockedStatic<SparkSession> staticMock =
+        org.mockito.Mockito.mockStatic(SparkSession.class)) {
+      staticMock.when(SparkSession::active).thenReturn(mockSpark);
+
+      parser.parsePlan(sql);
+
+      verify(mockTxnManager).savepoint(mockSpark, "BEFORE_LOAD");
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"ROLLBACK TO SAVEPOINT before_load", "ROLLBACK TO before_load"})
+  public void testRollbackToSavepointCallsTxnManager(String sql) throws Exception {
+    try (org.mockito.MockedStatic<SparkSession> staticMock =
+        org.mockito.Mockito.mockStatic(SparkSession.class)) {
+      staticMock.when(SparkSession::active).thenReturn(mockSpark);
+
+      parser.parsePlan(sql);
+
+      verify(mockTxnManager).rollbackToSavepoint(mockSpark, "BEFORE_LOAD");
+      verify(mockTxnManager, never()).rollback(any());
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"RELEASE SAVEPOINT before_load", "RELEASE before_load"})
+  public void testReleaseSavepointCallsTxnManager(String sql) throws Exception {
+    try (org.mockito.MockedStatic<SparkSession> staticMock =
+        org.mockito.Mockito.mockStatic(SparkSession.class)) {
+      staticMock.when(SparkSession::active).thenReturn(mockSpark);
+
+      parser.parsePlan(sql);
+
+      verify(mockTxnManager).releaseSavepoint(mockSpark, "BEFORE_LOAD");
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"SAVEPOINT 1abc", "SAVEPOINT a-b", "ROLLBACK TO SAVEPOINT a b"})
+  public void testInvalidSavepointNameThrows(String sql) throws Exception {
+    try (org.mockito.MockedStatic<SparkSession> staticMock =
+        org.mockito.Mockito.mockStatic(SparkSession.class)) {
+      staticMock.when(SparkSession::active).thenReturn(mockSpark);
+
+      assertThatThrownBy(() -> parser.parsePlan(sql))
+          .isInstanceOf(IllegalArgumentException.class)
+          .hasMessageContaining("savepoint name");
+    }
+  }
+
+  // -------------------------------------------------------------------------
   // USE SNAPSHOT <id> / USE SNAPSHOT NONE (Pillar 2 — consume an exported snapshot)
   // -------------------------------------------------------------------------
 

@@ -145,6 +145,35 @@ public class PolarisSparkSqlParser implements ParserInterface {
       return delegate.parsePlan(statusSql("Subtransaction aborted"));
     }
 
+    // -------------------------------------------------------------------------
+    // Savepoints (client-side: a savepoint is the transaction's branch heads)
+    // -------------------------------------------------------------------------
+
+    // SAVEPOINT <name>
+    if (normalized.startsWith("SAVEPOINT ")) {
+      String name = savepointName(normalized.substring("SAVEPOINT ".length()));
+      SparkSession spark = SparkSession.active();
+      txnManager(spark).savepoint(spark, name);
+      return delegate.parsePlan(statusSql("Savepoint created: " + name));
+    }
+
+    // ROLLBACK TO [SAVEPOINT] <name>
+    if (normalized.startsWith("ROLLBACK TO ")) {
+      String name =
+          savepointName(stripSavepointKeyword(normalized.substring("ROLLBACK TO ".length())));
+      SparkSession spark = SparkSession.active();
+      txnManager(spark).rollbackToSavepoint(spark, name);
+      return delegate.parsePlan(statusSql("Rolled back to savepoint: " + name));
+    }
+
+    // RELEASE [SAVEPOINT] <name>
+    if (normalized.startsWith("RELEASE ")) {
+      String name = savepointName(stripSavepointKeyword(normalized.substring("RELEASE ".length())));
+      SparkSession spark = SparkSession.active();
+      txnManager(spark).releaseSavepoint(spark, name);
+      return delegate.parsePlan(statusSql("Savepoint released: " + name));
+    }
+
     // CREATE SUBTRANSACTION FOR <table>[, <table>...]
     // e.g.  CREATE SUBTRANSACTION FOR ns.orders
     //       CREATE SUBTRANSACTION FOR ns.orders, ns.customers      -- one unit over 2 tables
@@ -267,6 +296,20 @@ public class PolarisSparkSqlParser implements ParserInterface {
         .conf()
         .getOption(String.format(TransactionManager.CONF_SESSION_ISOLATION, catalogName))
         .getOrElse(() -> TransactionManager.DEFAULT_ISOLATION);
+  }
+
+  /** A savepoint name: a plain identifier, upper-cased (names are case-insensitive). */
+  private static String savepointName(String token) {
+    String name = token.trim();
+    if (!name.matches("[A-Z_][A-Z0-9_]*")) {
+      throw new IllegalArgumentException("Invalid savepoint name: '" + name + "'");
+    }
+    return name;
+  }
+
+  private static String stripSavepointKeyword(String rest) {
+    String trimmed = rest.trim();
+    return trimmed.startsWith("SAVEPOINT ") ? trimmed.substring("SAVEPOINT ".length()) : trimmed;
   }
 
   private static String parseIsolation(String token) {

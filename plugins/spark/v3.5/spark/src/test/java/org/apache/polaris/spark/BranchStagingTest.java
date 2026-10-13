@@ -146,6 +146,43 @@ class BranchStagingTest {
     assertThat(mainFiles()).containsExactlyInAnyOrder("a", "mine");
   }
 
+  @Test
+  void aResetMovesEveryBranchBackOrDropsItInOneCommit() {
+    TableIdentifier other = TableIdentifier.of("ns", "other");
+    store.createTable(
+        other,
+        new Schema(Types.NestedField.required(1, "id", Types.LongType.get())),
+        PartitionSpec.unpartitioned());
+    long s0 = append("a");
+    branchAt(s0);
+    appendToBranch("kept");
+    long saved = table().refs().get(BRANCH).snapshotId();
+    appendToBranch("undone");
+    store.loadTable(other).newFastAppend().toBranch(BRANCH).commit();
+    onCommit(call -> () -> {});
+
+    BranchStaging.reset(rest, BRANCH, Map.of(IDENT, saved), List.of(other));
+
+    verify(rest, times(1)).commitTransaction(anyList());
+    assertThat(table().refs().get(BRANCH).snapshotId()).isEqualTo(saved);
+    assertThat(store.loadTable(other).refs()).doesNotContainKey(BRANCH);
+  }
+
+  @Test
+  void aResetFailsIfTheBranchMovesBeforeItLands() {
+    long s0 = append("a");
+    branchAt(s0);
+    long saved = table().refs().get(BRANCH).snapshotId();
+    appendToBranch("undone");
+    // Another write lands on the branch between reading its head and committing the reset.
+    onCommit(call -> () -> appendToBranch("late"));
+
+    assertThatThrownBy(() -> BranchStaging.reset(rest, BRANCH, Map.of(IDENT, saved), List.of()))
+        .isInstanceOf(CommitFailedException.class);
+
+    assertThat(table().refs().get(BRANCH).snapshotId()).isNotEqualTo(saved);
+  }
+
   /** On the n-th commit call, runs {@code before.apply(n)} and then applies the bundle. */
   private void onCommit(java.util.function.IntFunction<Runnable> before) {
     doAnswer(

@@ -1168,6 +1168,22 @@ public class JdbcTransactionPersistence {
     }
   }
 
+  /** Whether any commit of {@code tableUuid} is recorded in {@code committed_table_snapshots}. */
+  public boolean hasCommittedTableSnapshot(@Nonnull String tableUuid) throws SQLException {
+    String sql =
+        "SELECT 1 FROM committed_table_snapshots "
+            + "WHERE realm_id = ? AND catalog_id = ? AND table_uuid = ? LIMIT 1";
+    try (Connection conn = dataSource.getConnection();
+        PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, realmId);
+      ps.setLong(2, catalogId);
+      ps.setString(3, tableUuid);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
   /**
    * The {@code read_floor}: the highest {@code commit_scn} whose row is old enough that any
    * standalone read handle referencing it must already have exceeded its lease. Standalone reads no

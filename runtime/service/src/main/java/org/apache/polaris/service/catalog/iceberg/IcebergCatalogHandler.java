@@ -32,7 +32,9 @@ import com.google.common.collect.Maps;
 import io.quarkus.arc.InactiveBeanException;
 import io.smallrye.common.annotation.Identifier;
 import jakarta.enterprise.inject.Instance;
+import jakarta.ws.rs.ClientErrorException;
 import jakarta.ws.rs.ServiceUnavailableException;
+import jakarta.ws.rs.core.Response;
 import java.io.Closeable;
 import java.sql.SQLException;
 import java.time.Clock;
@@ -1227,10 +1229,10 @@ public abstract class IcebergCatalogHandler extends CatalogHandler implements Au
    * generic {@code updateEntitiesPropertiesIfNotChanged} plus a best-effort CTS insert per table.
    * {@code failureContext} is used only in the batch-commit error message.
    */
-  private void finalizeEntitiesWithCommittedSnapshots(
+  private long finalizeEntitiesWithCommittedSnapshots(
       List<EntityWithPath> pending, String failureContext) {
     if (pending.isEmpty()) {
-      return;
+      return -1;
     }
     PolarisCallContext ctx = callContext().getPolarisCallContext();
     JdbcTransactionPersistence jdbcTxn = buildJdbcTransactionPersistenceIfActive();
@@ -1269,12 +1271,12 @@ public abstract class IcebergCatalogHandler extends CatalogHandler implements Au
         updated.add(prepared);
       }
       try {
-        jdbc.writeEntitiesWithSnapshotRecords(ctx, updated, originals, ctsTemplates, jdbcTxn);
+        return jdbc.writeEntitiesWithSnapshotRecords(
+            ctx, updated, originals, ctsTemplates, jdbcTxn);
       } catch (RetryOnConcurrencyException e) {
         throw new CommitFailedException(
             "%s failed: an entity was concurrently modified: %s", failureContext, e.getMessage());
       }
-      return;
     }
 
     // Fallback path: generic batch entity commit, then best-effort CTS inserts (own transactions).
@@ -1298,6 +1300,50 @@ public abstract class IcebergCatalogHandler extends CatalogHandler implements Au
         }
       }
     }
+    return -1;
+  }
+
+  /**
+   * One line per multi-table commit: the point where all its tables become visible. A table whose
+   * change drops a transaction's staging branch ({@code txn_*}) is shown with that branch and what
+   * the commit does to {@code main}: a fast-forward, a rebase of N appends, or nothing (only the
+   * branch is dropped, e.g. ROLLBACK).
+   */
+  private static void logCommit(CommitTransactionRequest request, long commitScn) {
+    List<String> tables = new ArrayList<>();
+    for (UpdateTableRequest change : request.tableChanges()) {
+      tables.add(change.identifier() + describeBranchChange(change.updates()));
+    }
+    LOGGER.info(
+        "Committed {} table(s){}: {}",
+        tables.size(),
+        commitScn >= 0 ? " at commit_scn=" + commitScn : "",
+        tables);
+  }
+
+  private static String describeBranchChange(List<MetadataUpdate> updates) {
+    String branch = null;
+    boolean movesMain = false;
+    int added = 0;
+    for (MetadataUpdate update : updates) {
+      if (update instanceof MetadataUpdate.RemoveSnapshotRef remove
+          && remove.name().startsWith("txn_")) {
+        branch = remove.name();
+      } else if (update instanceof MetadataUpdate.SetSnapshotRef set
+          && SnapshotRef.MAIN_BRANCH.equals(set.name())) {
+        movesMain = true;
+      } else if (update instanceof MetadataUpdate.AddSnapshot) {
+        added++;
+      }
+    }
+    if (branch == null) {
+      return "";
+    }
+    String what =
+        !movesMain
+            ? "branch dropped"
+            : added > 0 ? "rebased " + added + " append(s)" : "fast-forward";
+    return " (" + branch + ": " + what + ")";
   }
 
   public TransactionService newTransactionServiceForCatalog() {
@@ -1440,6 +1486,23 @@ public abstract class IcebergCatalogHandler extends CatalogHandler implements Au
                   .build();
           return Optional.of(filterResponseToSnapshots(response, snapshots));
         }
+        // Fail closed: never fall back to the latest version for a pinned read.
+        throw switch (txnService.explainResolutionMiss(tableUuid, txnSnapshot.get())) {
+          case NOT_CREATED_YET ->
+              new NoSuchTableException(
+                  "Table does not exist at the transaction snapshot: %s", tableIdentifier);
+          case TOO_OLD ->
+              new ClientErrorException(
+                  "Transaction snapshot too old for table "
+                      + tableIdentifier
+                      + ": its history was purged; take a new snapshot",
+                  Response.Status.GONE);
+          case NO_HISTORY ->
+              new IllegalStateException(
+                  "No committed snapshot is recorded for table "
+                      + tableIdentifier
+                      + "; it cannot be read at a transaction snapshot");
+        };
       } catch (SQLException e) {
         throw new ServiceFailureException(
             e, "Transaction snapshot resolution failed for table %s", tableIdentifier);
@@ -1842,6 +1905,7 @@ public abstract class IcebergCatalogHandler extends CatalogHandler implements Au
     Map<TableIdentifier, TableMetadata> tableMetadataByIdentifier = new LinkedHashMap<>();
     Map<TableIdentifier, FileIO> tableFileIOs = new HashMap<>();
     boolean persistenceAttempted = false;
+    long commitScn;
     try {
       changesByTable.forEach((tableIdentifier, changes) -> {
         Table table = baseCatalog.loadTable(tableIdentifier);
@@ -1897,7 +1961,7 @@ public abstract class IcebergCatalogHandler extends CatalogHandler implements Au
       persistenceAttempted = true;
       // Commit the collected updates atomically and record committed_table_snapshots rows with a
       // shared commit_scn in the same transaction (when JDBC-backed).
-      finalizeEntitiesWithCommittedSnapshots(pendingUpdates, "Transaction commit");
+      commitScn = finalizeEntitiesWithCommittedSnapshots(pendingUpdates, "Transaction commit");
     } catch (RuntimeException e) {
       // No catalog entity is persisted until finalizeEntitiesWithCommittedSnapshots is reached, so
       // a failure before it leaves a definite orphan whatever its type. Once it has been attempted,
@@ -1916,6 +1980,7 @@ public abstract class IcebergCatalogHandler extends CatalogHandler implements Au
     for (MetadataFileCleanup cleanup : pendingCleanups) {
       cleanup.deleteRemovedMetadataFiles();
     }
+    logCommit(commitTransactionRequest, commitScn);
 
     eventAttributeMap().put(EventAttributes.TABLE_METADATAS, tableMetadataByIdentifier);
   }

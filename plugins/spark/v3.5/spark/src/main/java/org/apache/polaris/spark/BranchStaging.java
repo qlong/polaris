@@ -19,6 +19,7 @@
 package org.apache.polaris.spark;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.apache.iceberg.MetadataUpdate;
@@ -33,6 +34,8 @@ import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.rest.RESTCatalog;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Branch-based staging. Each table written in a transaction gets an Iceberg branch created at the
@@ -46,6 +49,8 @@ import org.apache.iceberg.rest.RESTCatalog;
  * from a freshly loaded base and would assert the current {@code main}, hiding a conflict.
  */
 final class BranchStaging {
+  private static final Logger LOG = LoggerFactory.getLogger(BranchStaging.class);
+
   /** Publish attempts, when a rebase races another commit to main. */
   private static final int MAX_PUBLISH_ATTEMPTS = 4;
 
@@ -95,41 +100,47 @@ final class BranchStaging {
    * @throws org.apache.iceberg.exceptions.CommitFailedException if a table's {@code main} moved and
    *     the transaction changed it with more than appends; nothing is applied
    */
-  static void publish(Catalog catalog, String branch, Map<TableIdentifier, Long> s0ByTable) {
+  static Map<TableIdentifier, BranchPublish.TableChange> publish(
+      Catalog catalog, String branch, Map<TableIdentifier, Long> s0ByTable) {
     for (int attempt = 1; ; attempt++) {
       // Building fails at once if a change cannot be rebased; only the commit race is retried.
-      List<TableCommit> commits = bundle(catalog, branch, s0ByTable);
+      Map<TableIdentifier, BranchPublish.TableChange> changes = changes(catalog, branch, s0ByTable);
+      List<TableCommit> commits = new ArrayList<>();
+      changes.forEach((ident, change) ->
+          commits.add(
+              ImmutableTableCommit.builder()
+                  .identifier(ident)
+                  .requirements(change.requirements())
+                  .updates(change.updates())
+                  .build()));
       try {
         rest(catalog).commitTransaction(commits);
-        return;
+        return changes;
       } catch (CommitFailedException e) {
         if (attempt >= MAX_PUBLISH_ATTEMPTS) {
           throw e;
         }
+        LOG.info(
+            "Publishing branch {} raced another commit (attempt {}/{}), rebuilding: {}",
+            branch,
+            attempt,
+            MAX_PUBLISH_ATTEMPTS,
+            e.getMessage());
       }
     }
   }
 
-  private static List<TableCommit> bundle(
+  private static Map<TableIdentifier, BranchPublish.TableChange> changes(
       Catalog catalog, String branch, Map<TableIdentifier, Long> s0ByTable) {
-    List<TableCommit> commits = new ArrayList<>();
+    Map<TableIdentifier, BranchPublish.TableChange> changes = new LinkedHashMap<>();
     for (Map.Entry<TableIdentifier, Long> entry : s0ByTable.entrySet()) {
       TableIdentifier ident = entry.getKey();
       Table table = catalog.loadTable(ident);
-      SnapshotRef ref = table.refs().get(branch);
-      if (ref == null) {
-        throw new IllegalStateException("Staging branch " + branch + " missing on " + ident);
-      }
-      BranchPublish.TableChange change =
-          BranchPublish.forTable(table, branch, ref.snapshotId(), entry.getValue());
-      commits.add(
-          ImmutableTableCommit.builder()
-              .identifier(ident)
-              .requirements(change.requirements())
-              .updates(change.updates())
-              .build());
+      changes.put(
+          ident,
+          BranchPublish.forTable(table, branch, head(table, ident, branch), entry.getValue()));
     }
-    return commits;
+    return changes;
   }
 
   /**
@@ -173,7 +184,11 @@ final class BranchStaging {
 
   /** The current head of {@code branch} on {@code ident}. */
   static long head(Catalog catalog, TableIdentifier ident, String branch) {
-    SnapshotRef ref = catalog.loadTable(ident).refs().get(branch);
+    return head(catalog.loadTable(ident), ident, branch);
+  }
+
+  private static long head(Table table, TableIdentifier ident, String branch) {
+    SnapshotRef ref = table.refs().get(branch);
     if (ref == null) {
       throw new IllegalStateException("Staging branch " + branch + " missing on " + ident);
     }

@@ -71,7 +71,10 @@ class BranchPublishTest {
     long head = appendToBranch("mine");
     append("theirs");
 
-    publish(head, s0);
+    BranchPublish.TableChange change = publish(head, s0);
+
+    assertThat(change.outcome()).isEqualTo(BranchPublish.Outcome.REBASED);
+    assertThat(change.describe()).isEqualTo("rebased 1 append(s)");
 
     assertThat(mainFiles()).containsExactlyInAnyOrder("a", "mine", "theirs");
     assertThat(table.refs()).doesNotContainKey(BRANCH);
@@ -98,7 +101,7 @@ class BranchPublishTest {
     long head = appendToBranch("mine-2");
     append("theirs");
 
-    publish(head, s0);
+    assertThat(publish(head, s0).rebasedAppends()).isEqualTo(2);
 
     assertThat(mainFiles()).containsExactlyInAnyOrder("a", "mine-1", "mine-2", "theirs");
   }
@@ -109,7 +112,7 @@ class BranchPublishTest {
     branchAt(s0);
     long head = appendToBranch("mine");
 
-    publish(head, s0);
+    assertThat(publish(head, s0).outcome()).isEqualTo(BranchPublish.Outcome.FAST_FORWARD);
 
     assertThat(table.currentSnapshot().snapshotId()).isEqualTo(head);
     assertThat(mainFiles()).containsExactlyInAnyOrder("a", "mine");
@@ -153,7 +156,7 @@ class BranchPublishTest {
     branchAt(s0);
     append("theirs");
 
-    publish(s0, s0);
+    assertThat(publish(s0, s0).outcome()).isEqualTo(BranchPublish.Outcome.UNWRITTEN);
 
     assertThat(mainFiles()).containsExactlyInAnyOrder("a", "theirs");
     assertThat(table.refs()).doesNotContainKey(BRANCH);
@@ -205,14 +208,16 @@ class BranchPublishTest {
     long head = appendToBranch("mine");
     append("theirs");
 
-    publish(head, null);
+    assertThat(publish(head, null).rebasedAppends()).isEqualTo(1); // the marked delete is skipped
 
     assertThat(mainFiles()).containsExactlyInAnyOrder("early", "mine", "theirs");
   }
 
-  private void publish(long head, Long base) {
+  private BranchPublish.TableChange publish(long head, Long base) {
     table.refresh();
-    apply(BranchPublish.forTable(table, BRANCH, head, base));
+    BranchPublish.TableChange change = BranchPublish.forTable(table, BRANCH, head, base);
+    apply(change);
+    return change;
   }
 
   /** Applies a change as the catalog would: requirements first, then all updates at once. */

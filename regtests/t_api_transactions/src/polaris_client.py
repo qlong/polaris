@@ -111,3 +111,9 @@ class PolarisClient:
         return requests.post(
             self._iceberg_url(path), json=body, headers=self._auth, timeout=10
         )
+
+    def iceberg_delete(self, path: str, params: dict | None = None):
+        return requests.delete(
+            self._iceberg_url(path), params=params, headers=self._auth, timeout=10
+        )
+

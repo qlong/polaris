@@ -66,8 +66,35 @@ public final class BranchPublish {
 
   private BranchPublish() {}
 
-  /** Requirements and updates for one table, ready for a multi-table commit. */
-  public record TableChange(List<UpdateRequirement> requirements, List<MetadataUpdate> updates) {}
+  /** What the publish does to one table. */
+  public enum Outcome {
+    /** Loaded for write but never written: only the branch is dropped. */
+    UNWRITTEN,
+    /** {@code main} was still at the base: moved to the branch head. */
+    FAST_FORWARD,
+    /** {@code main} had moved: the branch's appends were cherry-picked onto it. */
+    REBASED
+  }
+
+  /**
+   * Requirements and updates for one table, ready for a multi-table commit, and what they do
+   * ({@code rebasedAppends}: how many appends a rebase replays; 0 otherwise).
+   */
+  public record TableChange(
+      List<UpdateRequirement> requirements,
+      List<MetadataUpdate> updates,
+      Outcome outcome,
+      int rebasedAppends) {
+
+    /** A short description for logs, e.g. {@code rebased 2 append(s)}. */
+    public String describe() {
+      return switch (outcome) {
+        case UNWRITTEN -> "unwritten (branch dropped)";
+        case FAST_FORWARD -> "fast-forward";
+        case REBASED -> "rebased " + rebasedAppends + " append(s)";
+      };
+    }
+  }
 
   /**
    * @param table the live table, freshly loaded; a rebase writes its new snapshots through it
@@ -86,7 +113,7 @@ public final class BranchPublish {
     if (!written) {
       // Loaded for write but never written: nothing to publish, and nothing to conflict with.
       updates.add(new MetadataUpdate.RemoveSnapshotRef(branch));
-      return new TableChange(requirements, updates);
+      return new TableChange(requirements, updates, Outcome.UNWRITTEN, 0);
     }
     if (Objects.equals(mainId, base)) {
       // Null base: the table had no snapshot, so main must still not exist (null asserts absence).
@@ -94,21 +121,28 @@ public final class BranchPublish {
       updates.add(
           new MetadataUpdate.SetSnapshotRef(
               SnapshotRef.MAIN_BRANCH, head, SnapshotRefType.BRANCH, null, null, null));
-    } else {
-      requirements.add(new UpdateRequirement.AssertRefSnapshotID(SnapshotRef.MAIN_BRANCH, mainId));
-      updates.addAll(rebaseAppends(table, head, base, main));
+      updates.add(new MetadataUpdate.RemoveSnapshotRef(branch));
+      return new TableChange(requirements, updates, Outcome.FAST_FORWARD, 0);
     }
-    updates.add(new MetadataUpdate.RemoveSnapshotRef(branch));
-    return new TableChange(requirements, updates);
-  }
-
-  private static List<MetadataUpdate> rebaseAppends(
-      Table table, long head, @Nullable Long base, @Nullable Snapshot main) {
     if (main == null) {
       throw new CommitFailedException(
           "Cannot rebase %s: its main branch was removed since the transaction began",
           table.name());
     }
+    List<Snapshot> own = ownAppends(table, head, base, main);
+    requirements.add(new UpdateRequirement.AssertRefSnapshotID(SnapshotRef.MAIN_BRANCH, mainId));
+    updates.addAll(cherryPick(table, own));
+    updates.add(new MetadataUpdate.RemoveSnapshotRef(branch));
+    return new TableChange(requirements, updates, Outcome.REBASED, own.size());
+  }
+
+  /**
+   * The branch's own snapshots, oldest first, if every one is an append.
+   *
+   * @throws CommitFailedException if the branch holds any other change
+   */
+  private static List<Snapshot> ownAppends(
+      Table table, long head, @Nullable Long base, Snapshot main) {
     // The branch's own snapshots: from the head back to the base, or to the first snapshot that is
     // already in main's history. Oldest first.
     Set<Long> mainHistory = new HashSet<>(SnapshotUtil.ancestorIds(main, table::snapshot));
@@ -129,6 +163,11 @@ public final class BranchPublish {
             table.name(), s.snapshotId(), s.operation());
       }
     }
+    return own;
+  }
+
+  /** Cherry-picks {@code own} onto main in an uncommitted transaction; returns its changes. */
+  private static List<MetadataUpdate> cherryPick(Table table, List<Snapshot> own) {
     Transaction txn = table.newTransaction();
     try {
       for (Snapshot s : own) {

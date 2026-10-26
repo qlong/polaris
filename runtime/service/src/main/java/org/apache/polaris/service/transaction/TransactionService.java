@@ -99,7 +99,7 @@ public class TransactionService {
   public MintedSnapshot createTransactionSnapshot(int leaseSeconds) throws SQLException {
     long readPoint = persistence.captureReadPoint();
     String handle = TxnSnapshotHandle.encode(readPoint);
-    LOGGER.info(
+    LOGGER.debug(
         "TxnSnapshot minted (handle-only): read_point={} requested_lease_seconds={}",
         readPoint,
         leaseSeconds);
@@ -216,9 +216,14 @@ public class TransactionService {
     // insertTxnSnapshot + insertTransaction). Keeps BEGIN from tripling its draw on the connection
     // pool under write concurrency. Read-only transactions never reach this path (the Spark client
     // mints a stateless read handle instead), so this optimizes the write BEGIN specifically.
-    persistence.beginTransactionAtomically(row, snapRow);
+    TxnSnapshotRow snapshot = persistence.beginTransactionAtomically(row, snapRow);
     LOGGER.info(
-        "Transaction started: txn_id={} isolation={} expires={}", txnId, isolation, expiresAt);
+        "Transaction started: txn_id={} isolation={} owner={} read_point={} expires={}",
+        txnId,
+        row.isolation(),
+        ownerPrincipal,
+        snapshot != null ? snapshot.readPoint() : "latest",
+        expiresAt);
     return row;
   }
 
@@ -493,10 +498,10 @@ public class TransactionService {
       throw e;
     }
     LOGGER.info(
-        "Branch subtransaction created: subtxn_id={} txn_id={} tables={}",
+        "Subtransaction created: subtxn_id={} txn_id={} tables={}",
         subtxnId,
         txnId,
-        tables.size());
+        tables.stream().map(SubtxnTableSpec::tableUuid).toList());
     return new SubtxnInfo(persistence.findSubtxn(subtxnId).orElseThrow(), ops, txn.txnSnapshotId());
   }
 
@@ -655,6 +660,32 @@ public class TransactionService {
   // ---------------------------------------------------------------------------
   // Snapshot resolution (loadTable with txn_snapshot_id)
   // ---------------------------------------------------------------------------
+
+  /** Why a read point found no version of a table (see {@link #explainResolutionMiss}). */
+  public enum ResolutionMiss {
+    /** The table's first recorded commit is after the read point: it did not exist yet. */
+    NOT_CREATED_YET,
+    /** The read point is below the purge watermark: its history may be gone (too old). */
+    TOO_OLD,
+    /** No commit of the table is recorded at all: the bookkeeping is inconsistent. */
+    NO_HISTORY
+  }
+
+  /**
+   * Explains why {@link #resolveTableMetadataLocation} found nothing, so the read fails closed
+   * instead of falling back to the latest version. Purging only removes rows below a read point
+   * older than the watermark, so a miss at or above the watermark means the table was created after
+   * the read point.
+   */
+  public ResolutionMiss explainResolutionMiss(String tableUuid, String handle) throws SQLException {
+    if (!persistence.hasCommittedTableSnapshot(tableUuid)) {
+      return ResolutionMiss.NO_HISTORY;
+    }
+    long readPoint = TxnSnapshotHandle.decode(handle).readPoint();
+    return readPoint < persistence.getWatermark()
+        ? ResolutionMiss.TOO_OLD
+        : ResolutionMiss.NOT_CREATED_YET;
+  }
 
   /**
    * Resolves the metadata location for {@code tableUuid} as visible under the opaque read-point

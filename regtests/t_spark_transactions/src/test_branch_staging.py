@@ -386,3 +386,23 @@ def test_an_append_survives_a_concurrent_delete(txn_spark, other, t, isolation):
     assert count(reader, t["orders"], "order_id = 1230") == 1
     assert refs(reader, t["orders"]) == ["main"]
 
+
+def test_a_table_created_after_the_read_point_is_not_visible_at_it(
+    txn_spark, other, t, catalog_name, test_ns
+):
+    """REPEATABLE READ: a table another session creates after the read point does not exist in
+    the transaction (it must not fall back to the table's latest data)."""
+    late = f"{catalog_name}.{test_ns['ns']}.created_after_read_point"
+    txn_spark.sql("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+    count(txn_spark, t["orders"])  # fixes the read point
+    writer = other()
+    writer.sql(f"CREATE TABLE {late} (id BIGINT) USING iceberg")
+    writer.sql(f"INSERT INTO {late} VALUES (1)")
+    try:
+        with pytest.raises(Exception, match="TABLE_OR_VIEW_NOT_FOUND"):
+            txn_spark.sql(f"SELECT * FROM {late}").collect()
+        assert count(other(), late) == 1  # outside the transaction it exists
+    finally:
+        txn_spark.sql("ROLLBACK")
+        writer.sql(f"DROP TABLE IF EXISTS {late} PURGE")
+

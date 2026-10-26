@@ -29,6 +29,8 @@ writers.  Handles are reclaimed purely by TTL — there is no server-side DELETE
 or renew for standalone read handles.
 """
 
+import uuid
+
 
 class TestTransactionSnapshotCreate:
     """Create lifecycle."""
@@ -113,6 +115,39 @@ class TestSnapshotConsistentRead:
         assert resp.status_code == 400, (
             f"expected 400 for malformed handle, got {resp.status_code}: {resp.text}"
         )
+
+
+class TestSnapshotFailsClosed:
+    """A pinned read never falls back to the latest version of a table."""
+
+    def test_a_table_created_after_the_snapshot_is_not_found_at_it(
+        self, client, snapshot, namespace
+    ):
+        name = f"created_after_snapshot_{uuid.uuid4().hex[:8]}"
+        created = client.iceberg_post(
+            f"/namespaces/{namespace}/tables",
+            {
+                "name": name,
+                "schema": {
+                    "type": "struct",
+                    "schema-id": 0,
+                    "fields": [{"id": 1, "name": "id", "type": "long", "required": False}],
+                },
+            },
+        )
+        created.raise_for_status()
+        try:
+            latest = client.iceberg_get(f"/namespaces/{namespace}/tables/{name}")
+            assert latest.status_code == 200
+            pinned = client.iceberg_get(
+                f"/namespaces/{namespace}/tables/{name}",
+                params={"txn_snapshot": snapshot["txn_snapshot"]},
+            )
+            assert pinned.status_code == 404, f"{pinned.status_code}: {pinned.text}"
+        finally:
+            client.iceberg_delete(
+                f"/namespaces/{namespace}/tables/{name}", params={"purgeRequested": "true"}
+            )
 
 
 class TestSnapshotExportableHandle:

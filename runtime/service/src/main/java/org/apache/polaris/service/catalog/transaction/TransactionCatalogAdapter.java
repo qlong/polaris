@@ -669,7 +669,6 @@ public class TransactionCatalogAdapter
       String txnToken)
       throws SQLException {
     TransactionService.BranchPublishPlan plan = txnService.prepareBranchPublish(txnId, txnToken);
-    LOGGER.info("Committing txn={} (branch): publishing {} table(s)", txnId, plan.winners().size());
     if (plan.winners().isEmpty()) {
       return;
     }
@@ -678,6 +677,7 @@ public class TransactionCatalogAdapter
         // Building fails at once if a change cannot be rebased; only the commit race is retried.
         List<UpdateTableRequest> changes = publishChanges(plan, catalogName, principal);
         try {
+          // The commit logs each table, its branch and what it does to main.
           handler.commitTransaction(
               new org.apache.iceberg.rest.requests.CommitTransactionRequest(changes));
           return;
@@ -685,6 +685,12 @@ public class TransactionCatalogAdapter
           if (attempt >= MAX_PUBLISH_ATTEMPTS) {
             throw e;
           }
+          LOGGER.info(
+              "Publishing txn={} raced another commit (attempt {}/{}), rebuilding: {}",
+              txnId,
+              attempt,
+              MAX_PUBLISH_ATTEMPTS,
+              e.getMessage());
         }
       }
     } catch (CommitFailedException e) {

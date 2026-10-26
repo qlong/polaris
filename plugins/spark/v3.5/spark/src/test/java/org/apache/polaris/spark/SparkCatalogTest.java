@@ -1164,6 +1164,29 @@ public class SparkCatalogTest {
     }
   }
 
+  /**
+   * A table already written in the transaction is read and written on the transaction's branch:
+   * loadTable returns Iceberg's SparkTable bound to that branch (built directly, not through the
+   * {@code branch_<name>} identifier lookup).
+   */
+  @Test
+  void testATableWrittenInTheTransactionIsBoundToItsBranch() throws Exception {
+    Identifier ident = Identifier.of(defaultNS, "txn-branch-test");
+    Map<String, String> props = Maps.newHashMap();
+    props.put(TableCatalog.PROP_LOCATION, "file:///tmp/polaris-txn-branch-test/");
+    catalog.createTable(ident, defaultSchema, new Transform[0], props);
+    BranchStaging.createBranch(((SparkTable) catalog.loadTable(ident)).table(), "txn_1", null);
+    Mockito.when(catalog.txnManager.isBranchMode(Mockito.any())).thenReturn(true);
+    Mockito.when(catalog.txnManager.isBranchTable(Mockito.any(), Mockito.any())).thenReturn(true);
+    Mockito.when(catalog.txnManager.txnBranch(Mockito.any())).thenReturn("txn_1");
+
+    Table table = catalog.loadTable(ident);
+
+    assertThat(table).isInstanceOf(SparkTable.class);
+    assertThat(((SparkTable) table).branch()).isEqualTo("txn_1");
+    assertThat(((SparkTable) table).table().refs()).containsKey("txn_1");
+  }
+
   private void createAndValidateGenericTableWithLoad(
       InMemorySparkCatalog sparkCatalog, Identifier identifier, StructType schema, String format)
       throws Exception {

@@ -205,13 +205,16 @@ public class JdbcBasePersistenceImpl implements BasePersistence, IntegrationPers
    * each updated entity, e.g. bumped its version). {@code snapshotRowTemplates} carry table_uuid /
    * iceberg_snapshot_id / metadata_location; their scn field is ignored (the shared scn is stamped
    * here).
+   *
+   * @return the shared {@code commit_scn}, or -1 if no snapshot row was written
    */
-  public void writeEntitiesWithSnapshotRecords(
+  public long writeEntitiesWithSnapshotRecords(
       @NonNull PolarisCallContext callCtx,
       @NonNull List<PolarisBaseEntity> entities,
       @Nullable List<PolarisBaseEntity> originalEntities,
       @NonNull List<JdbcTransactionPersistence.CommittedTableSnapshotRow> snapshotRowTemplates,
       @NonNull JdbcTransactionPersistence jdbcTxn) {
+    long[] committedScn = {-1};
     try {
       datasourceOperations.runWithinTransaction(connection -> {
         for (int i = 0; i < entities.size(); i++) {
@@ -222,6 +225,7 @@ public class JdbcBasePersistenceImpl implements BasePersistence, IntegrationPers
         }
         if (!snapshotRowTemplates.isEmpty()) {
           long commitScn = jdbcTxn.allocateCommitScn(connection);
+          committedScn[0] = commitScn;
           for (JdbcTransactionPersistence.CommittedTableSnapshotRow tmpl : snapshotRowTemplates) {
             jdbcTxn.insertCommittedTableSnapshot(
                 connection,
@@ -240,6 +244,7 @@ public class JdbcBasePersistenceImpl implements BasePersistence, IntegrationPers
       throw new RuntimeException(
           "Error persisting entities with snapshot records: " + e.getMessage(), e);
     }
+    return committedScn[0];
   }
 
   @Override

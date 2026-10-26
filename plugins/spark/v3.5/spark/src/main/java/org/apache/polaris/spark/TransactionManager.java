@@ -196,16 +196,18 @@ public class TransactionManager {
       return;
     }
     String branch = getConf(spark, CONF_TXN_BRANCH);
+    Map<TableIdentifier, BranchPublish.TableChange> published;
     try {
-      BranchStaging.publish(icebergCatalog, branch, tables);
+      published = BranchStaging.publish(icebergCatalog, branch, tables);
     } catch (CommitFailedException e) {
       // A conflict that could not be rebased (more than appends on a moved table) aborts.
       dropBranchesQuietly(branch, tables);
       throw new CommitFailedException(
           e, "Transaction aborted (branch %s): a table changed since it was read: %s", branch, e);
     }
-    System.out.println(
-        "Transaction committed  (branch=" + branch + ", tables=" + tables.keySet() + ")");
+    List<String> outcomes = new ArrayList<>();
+    published.forEach((table, change) -> outcomes.add(table + ": " + change.describe()));
+    System.out.println("Transaction committed  (branch=" + branch + ", tables=" + outcomes + ")");
   }
 
   private void dropBranchesQuietly(String branch, Map<TableIdentifier, Long> tables) {
@@ -516,11 +518,10 @@ public class TransactionManager {
     if (snapHandle != null) {
       setConf(spark, CONF_TXN_SNAPSHOT_ID, snapHandle);
     }
+    // The txn token is the transaction's credential; it stays in session conf, never in output.
     System.out.println(
         "Transaction started  txn_id="
             + txn.txnId()
-            + ", txn_token="
-            + txn.txnToken()
             + (snapHandle != null ? ", txn_snapshot=" + snapHandle : ", (READ_COMMITTED)"));
   }
 

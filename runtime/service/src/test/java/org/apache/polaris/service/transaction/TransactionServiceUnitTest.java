@@ -372,8 +372,62 @@ class TransactionServiceUnitTest {
   }
 
   // ---------------------------------------------------------------------------
+  // Pinned reads fail closed
+  // ---------------------------------------------------------------------------
+
+  @Test
+  void aPinnedReadResolvesTheVersionCurrentAtItsReadPoint() throws Exception {
+    commitTable("t", "v1");
+    String handle = service.createTransactionSnapshot(3600).handle();
+    commitTable("t", "v2");
+
+    assertThat(service.resolveTableMetadataLocation("t", handle)).hasValue("v1");
+  }
+
+  @Test
+  void aTableCreatedAfterTheReadPointIsNotFoundAtIt() throws Exception {
+    commitTable("old", "v1");
+    String handle = service.createTransactionSnapshot(3600).handle();
+    commitTable("new", "v1");
+
+    assertThat(service.resolveTableMetadataLocation("new", handle)).isEmpty();
+    assertThat(service.explainResolutionMiss("new", handle))
+        .isEqualTo(TransactionService.ResolutionMiss.NOT_CREATED_YET);
+  }
+
+  @Test
+  void aReadPointWhoseHistoryWasPurgedIsTooOld() throws Exception {
+    commitTable("t", "v1");
+    String handle = service.createTransactionSnapshot(3600).handle();
+    commitTable("t", "v2");
+    commitTable("t", "v3");
+    long watermark = persistence.captureReadPoint();
+    persistence.upsertWatermark(watermark);
+    persistence.purgeCommittedSnapshotsBelowWatermark(watermark);
+
+    assertThat(service.resolveTableMetadataLocation("t", handle)).isEmpty();
+    assertThat(service.explainResolutionMiss("t", handle))
+        .isEqualTo(TransactionService.ResolutionMiss.TOO_OLD);
+  }
+
+  @Test
+  void aTableWithNoRecordedCommitsHasNoHistory() throws Exception {
+    String handle = service.createTransactionSnapshot(3600).handle();
+
+    assertThat(service.explainResolutionMiss("never-recorded", handle))
+        .isEqualTo(TransactionService.ResolutionMiss.NO_HISTORY);
+  }
+
+  // ---------------------------------------------------------------------------
   // Helpers
   // ---------------------------------------------------------------------------
+
+  /** Records one committed version of {@code table}, advancing the commit clock. */
+  private void commitTable(String table, String metadataLocation) throws Exception {
+    persistence.insertCommittedTableSnapshotRow(
+        new JdbcTransactionPersistence.CommittedTableSnapshotRow(
+            table, JdbcTransactionPersistence.UNASSIGNED_SCN, null, metadataLocation));
+  }
 
   private void commit(JdbcTransactionPersistence.TransactionRow txn) throws Exception {
     service.prepareBranchPublish(txn.txnId(), txn.txnToken());

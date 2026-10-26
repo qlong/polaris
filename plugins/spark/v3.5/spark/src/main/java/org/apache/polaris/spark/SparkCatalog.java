@@ -18,7 +18,6 @@
  */
 package org.apache.polaris.spark;
 
-import java.util.Arrays;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -142,14 +141,33 @@ public class SparkCatalog extends BasePolarisSparkCatalog
   }
 
   /**
-   * Iceberg's own Spark table bound to {@code branch}: native reads, writes and retries. Loaded
-   * through Iceberg's {@code db.t.branch_<name>} identifier, which works across Iceberg versions
-   * (SparkTable's branch constructor/factory differs between 1.10 and 1.11).
+   * Iceberg's own Spark table bound to {@code branch}: native reads, writes and retries. Built
+   * directly rather than through Iceberg's {@code db.t.branch_<name>} identifier, which first looks
+   * {@code branch_<name>} up as a table and logs a 404 on every load. The factory differs by
+   * version: {@code SparkTable.create(Table, String)} from Iceberg 1.11, the {@code (Table, String,
+   * boolean)} constructor before.
    */
   private Table loadBranchTable(Identifier ident, String branch) throws NoSuchTableException {
-    String[] namespace = Arrays.copyOf(ident.namespace(), ident.namespace().length + 1);
-    namespace[namespace.length - 1] = ident.name();
-    return this.icebergsSparkCatalog.loadTable(Identifier.of(namespace, "branch_" + branch));
+    org.apache.iceberg.Table table = liveIcebergTable(ident);
+    try {
+      try {
+        return (Table)
+            SparkTable.class
+                .getMethod("create", org.apache.iceberg.Table.class, String.class)
+                .invoke(null, table, branch);
+      } catch (NoSuchMethodException e) {
+        return SparkTable.class
+            .getConstructor(org.apache.iceberg.Table.class, String.class, boolean.class)
+            .newInstance(table, branch, true);
+      }
+    } catch (java.lang.reflect.InvocationTargetException e) {
+      if (e.getCause() instanceof RuntimeException runtime) {
+        throw runtime; // e.g. the branch does not exist
+      }
+      throw new IllegalStateException("Cannot bind " + ident + " to branch " + branch, e);
+    } catch (ReflectiveOperationException e) {
+      throw new IllegalStateException("No SparkTable factory for branch " + branch, e);
+    }
   }
 
   private org.apache.iceberg.Table liveIcebergTable(Identifier ident) throws NoSuchTableException {

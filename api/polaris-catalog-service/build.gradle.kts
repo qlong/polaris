@@ -49,7 +49,27 @@ val policyManagementModels =
     "ListPoliciesResponse",
   )
 
-val models = (genericTableModels + policyManagementModels).joinToString(",")
+val transactionModels =
+  listOf(
+    "TransactionIsolation",
+    "TransactionStatus",
+    "SubtransactionStatus",
+    "SubtransactionAttempt",
+    "CreateTransactionSnapshotRequest",
+    "TransactionSnapshot",
+    "BeginTransactionRequest",
+    "Transaction",
+    // CommitPolarisTransactionRequest is not listed: its body is empty, so it is generated as
+    // Object.
+    "SubtransactionTable",
+    "CreateSubtransactionRequest",
+    "SubtransactionOperation",
+    "Subtransaction",
+    "RollbackSubtransactionRequest",
+    "RenewLeaseRequest",
+  )
+
+val models = (genericTableModels + policyManagementModels + transactionModels).joinToString(",")
 
 dependencies {
   implementation(project(":polaris-core"))
@@ -101,7 +121,7 @@ openApiGenerate {
   ignoreFileOverride = rootDir.file(".openapi-generator-ignore")
   removeOperationIdPrefix.set(true)
   templateDir = templatesDir
-  globalProperties.put("apis", "GenericTableApi,PolicyApi")
+  globalProperties.put("apis", "GenericTableApi,PolicyApi,TransactionApi")
   globalProperties.put("models", models)
   globalProperties.put("apiDocs", "false")
   globalProperties.put("modelTests", "false")

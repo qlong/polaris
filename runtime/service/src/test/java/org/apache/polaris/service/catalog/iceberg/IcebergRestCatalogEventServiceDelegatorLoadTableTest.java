@@ -89,6 +89,7 @@ public class IcebergRestCatalogEventServiceDelegatorLoadTableTest {
             any(),
             any(),
             any(),
+            any(),
             any(RealmContext.class),
             any(SecurityContext.class)))
         .thenReturn(Response.notModified().build());
@@ -100,6 +101,7 @@ public class IcebergRestCatalogEventServiceDelegatorLoadTableTest {
             "t1",
             null,
             "W/\"etag\"",
+            null,
             null,
             null,
             mock(RealmContext.class),
@@ -136,6 +138,7 @@ public class IcebergRestCatalogEventServiceDelegatorLoadTableTest {
             any(),
             any(),
             any(),
+            any(),
             any(RealmContext.class),
             any(SecurityContext.class)))
         .thenReturn(Response.ok(loadTableResponse).build());
@@ -144,6 +147,7 @@ public class IcebergRestCatalogEventServiceDelegatorLoadTableTest {
         "prefix",
         "ns",
         "t1",
+        null,
         null,
         null,
         null,

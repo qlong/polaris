@@ -79,6 +79,7 @@ import org.apache.polaris.core.storage.StorageAccessProperty;
 import org.apache.polaris.core.storage.aws.S3CredentialVendingMechanism;
 import org.apache.polaris.core.storage.cache.StorageCredentialCache;
 import org.apache.polaris.core.storage.cache.StorageCredentialCacheConfig;
+import org.apache.polaris.persistence.relational.jdbc.DatasourceOperations;
 import org.apache.polaris.service.admin.AwsEndpointCatalogConfigValidator;
 import org.apache.polaris.service.admin.BigLakeCatalogValidator;
 import org.apache.polaris.service.admin.CatalogConfigValidators;
@@ -437,6 +438,13 @@ public record TestServices(
 
       TaskExecutor taskExecutor = Mockito.mock(TaskExecutor.class);
 
+      @SuppressWarnings("unchecked")
+      Instance<javax.sql.DataSource> jdbcDataSources = Mockito.mock(Instance.class);
+      Mockito.when(jdbcDataSources.isResolvable()).thenReturn(false);
+      @SuppressWarnings("unchecked")
+      Instance<DatasourceOperations> datasourceOperationsInstance = Mockito.mock(Instance.class);
+      Mockito.when(datasourceOperationsInstance.isResolvable()).thenReturn(false);
+
       PolarisEventDispatcher polarisEventDispatcher = new InMemoryEventCollector();
 
       IdempotencyConfiguration idempotencyConfiguration =
@@ -468,7 +476,9 @@ public record TestServices(
               metaStoreManager,
               callContext,
               principal,
-              idempotencyRequestContext);
+              idempotencyRequestContext,
+              jdbcDataSources,
+              datasourceOperationsInstance);
 
       ReservedProperties reservedProperties = ReservedProperties.NONE;
 
@@ -542,6 +552,8 @@ public record TestServices(
                         .accessDelegationModeResolver(
                             new DefaultAccessDelegationModeResolver(realmConfig))
                         .idempotencyRequestContext(idempotencyRequestContext)
+                        .jdbcDataSource(jdbcDataSources)
+                        .datasourceOperations(datasourceOperationsInstance)
                         .build();
                   }
                 };

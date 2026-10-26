@@ -23,27 +23,38 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.google.common.collect.Maps;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import org.apache.hadoop.conf.Configuration;
+import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.DistributionMode;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.SortOrder;
+import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableMetadataParser;
+import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.actions.DeleteReachableFiles;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.hadoop.HadoopFileIO;
 import org.apache.iceberg.spark.SparkUtil;
 import org.apache.iceberg.spark.SparkWriteRequirements;
 import org.apache.iceberg.spark.SparkWriteUtil;
 import org.apache.iceberg.spark.actions.DeleteReachableFilesSparkAction;
 import org.apache.iceberg.spark.actions.SparkActions;
 import org.apache.iceberg.spark.source.SparkTable;
+import org.apache.iceberg.types.Types;
 import org.apache.polaris.spark.utils.DeltaHelper;
 import org.apache.polaris.spark.utils.HudiHelper;
 import org.apache.polaris.spark.utils.PaimonHelper;
@@ -191,6 +202,12 @@ public class SparkCatalogTest {
       catalog.initialize(catalogName, new CaseInsensitiveStringMap(catalogConfig));
       catalog.createNamespace(defaultNS, Maps.newHashMap());
     }
+
+    // loadTable calls txnManager.resolveMetadataLocation; initialize to a no-op mock so
+    // tests that don't exercise the transaction path don't NPE. Individual tests override this.
+    catalog.txnManager = Mockito.mock(TransactionManager.class);
+    Mockito.when(catalog.txnManager.resolveMetadataLocation(Mockito.any(), Mockito.any()))
+        .thenReturn(Optional.empty());
   }
 
   @AfterEach
@@ -1043,6 +1060,108 @@ public class SparkCatalogTest {
     assertThat(catalog.dropTable(identifier)).isTrue();
     assertThat(catalog.tableExists(identifier)).isFalse();
     assertThat(catalog.listTables(defaultNS)).isEmpty();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Pinned reads in a transaction
+  // ---------------------------------------------------------------------------
+
+  /**
+   * A pinned read is read-only: it is backed by StaticTableOperations, never by the live table's
+   * operations, so a write through it fails instead of reaching the live table. Writes in a
+   * transaction go to the transaction's branch instead.
+   */
+  @Test
+  void testLoadTableInTransactionIsReadOnly() throws Exception {
+    // A live table exists, so the read-only result is not a fallback for an unreachable table.
+    Identifier ident = Identifier.of(defaultNS, "txn-read-only-test");
+    Map<String, String> props = Maps.newHashMap();
+    props.put(TableCatalog.PROP_LOCATION, "file:///tmp/polaris-txn-read-only-test/");
+    catalog.createTable(ident, defaultSchema, new Transform[0], props);
+
+    // Write a standalone metadata file to disk — this is the "pinned" snapshot the txn sees.
+    Path tempDir = Files.createTempDirectory("polaris-pinned-ops-");
+    String pinnedMetaPath = tempDir.resolve("v1.metadata.json").toUri().toString();
+    Schema pinnedSchema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()));
+    TableMetadata pinnedMeta =
+        TableMetadata.newTableMetadata(
+            pinnedSchema,
+            PartitionSpec.unpartitioned(),
+            SortOrder.unsorted(),
+            "file:///tmp/polaris-txn-read-only-test/",
+            Maps.newHashMap());
+    HadoopFileIO fio = new HadoopFileIO(new Configuration());
+    TableMetadataParser.write(pinnedMeta, fio.newOutputFile(pinnedMetaPath));
+
+    // Simulate an active REPEATABLE_READ transaction.
+    Mockito.when(catalog.txnManager.resolveMetadataLocation(Mockito.any(), Mockito.any()))
+        .thenReturn(Optional.of(pinnedMetaPath));
+
+    try (MockedStatic<SparkUtil> su = Mockito.mockStatic(SparkUtil.class)) {
+      su.when(() -> SparkUtil.hadoopConfCatalogOverrides(Mockito.any(), Mockito.any()))
+          .thenReturn(new Configuration());
+
+      Table txnTable = catalog.loadTable(ident);
+
+      assertThat(txnTable).isInstanceOf(SparkTable.class);
+      TableOperations ops = ((BaseTable) ((SparkTable) txnTable).table()).operations();
+
+      assertThatThrownBy(() -> ops.metadataFileLocation("00001.metadata.json"))
+          .as("a pinned read must not expose the live table's write helpers")
+          .isInstanceOf(UnsupportedOperationException.class)
+          .hasMessageContaining("static table");
+    }
+  }
+
+  /**
+   * When inside a transaction, current() and refresh() must return the PINNED snapshot's metadata —
+   * not the live table's current state. This guarantees REPEATABLE_READ semantics.
+   */
+  @Test
+  void testLoadTableInTransactionPinsReadsToSpecifiedSnapshot() throws Exception {
+    Identifier ident = Identifier.of(defaultNS, "txn-pin-read-test");
+    Map<String, String> props = Maps.newHashMap();
+    props.put(TableCatalog.PROP_LOCATION, "file:///tmp/polaris-txn-pin-read-test/");
+    // Live table uses defaultSchema (id: long, name: string).
+    catalog.createTable(ident, defaultSchema, new Transform[0], props);
+
+    // Pinned metadata has a completely different schema with a sentinel column.
+    Path tempDir = Files.createTempDirectory("polaris-pinned-read-");
+    String pinnedMetaPath = tempDir.resolve("v1.metadata.json").toUri().toString();
+    Schema pinnedSchema =
+        new Schema(Types.NestedField.required(99, "txn_pinned_sentinel", Types.IntegerType.get()));
+    TableMetadata pinnedMeta =
+        TableMetadata.newTableMetadata(
+            pinnedSchema,
+            PartitionSpec.unpartitioned(),
+            SortOrder.unsorted(),
+            "file:///tmp/polaris-txn-pin-read-test/",
+            Maps.newHashMap());
+    HadoopFileIO fio = new HadoopFileIO(new Configuration());
+    TableMetadataParser.write(pinnedMeta, fio.newOutputFile(pinnedMetaPath));
+
+    Mockito.when(catalog.txnManager.resolveMetadataLocation(Mockito.any(), Mockito.any()))
+        .thenReturn(Optional.of(pinnedMetaPath));
+
+    try (MockedStatic<SparkUtil> su = Mockito.mockStatic(SparkUtil.class)) {
+      su.when(() -> SparkUtil.hadoopConfCatalogOverrides(Mockito.any(), Mockito.any()))
+          .thenReturn(new Configuration());
+
+      Table txnTable = catalog.loadTable(ident);
+      TableOperations ops = ((BaseTable) ((SparkTable) txnTable).table()).operations();
+
+      // Both current() and refresh() must return the PINNED metadata, not the live table's.
+      assertThat(ops.current().schema().findField("txn_pinned_sentinel"))
+          .as("current() must return pinned metadata with sentinel column")
+          .isNotNull();
+      assertThat(ops.refresh().schema().findField("txn_pinned_sentinel"))
+          .as("refresh() must also return pinned metadata — no live re-fetch")
+          .isNotNull();
+      // Live table column must NOT be visible through the pinned view.
+      assertThat(ops.current().schema().findField("name"))
+          .as("live table column 'name' must not bleed into pinned view")
+          .isNull();
+    }
   }
 
   private void createAndValidateGenericTableWithLoad(

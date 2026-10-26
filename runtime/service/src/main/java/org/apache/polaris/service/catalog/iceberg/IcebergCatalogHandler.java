@@ -29,9 +29,12 @@ import static org.apache.polaris.service.catalog.common.ExceptionUtils.notFoundE
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Maps;
+import io.quarkus.arc.InactiveBeanException;
 import io.smallrye.common.annotation.Identifier;
 import jakarta.enterprise.inject.Instance;
+import jakarta.ws.rs.ServiceUnavailableException;
 import java.io.Closeable;
+import java.sql.SQLException;
 import java.time.Clock;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
@@ -50,12 +53,14 @@ import java.util.UUID;
 import java.util.function.Function;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
+import javax.sql.DataSource;
 import org.apache.iceberg.BaseMetadataTable;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.MetadataTableType;
 import org.apache.iceberg.MetadataUpdate;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.RetryableValidationException;
+import org.apache.iceberg.SnapshotRef;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
@@ -71,6 +76,7 @@ import org.apache.iceberg.exceptions.BadRequestException;
 import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.ForbiddenException;
 import org.apache.iceberg.exceptions.NoSuchTableException;
+import org.apache.iceberg.exceptions.ServiceFailureException;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.metrics.ScanReport;
 import org.apache.iceberg.rest.credentials.ImmutableCredential;
@@ -92,6 +98,7 @@ import org.apache.iceberg.rest.responses.ListTablesResponse;
 import org.apache.iceberg.rest.responses.LoadTableResponse;
 import org.apache.iceberg.rest.responses.LoadViewResponse;
 import org.apache.iceberg.rest.responses.UpdateNamespacePropertiesResponse;
+import org.apache.polaris.core.PolarisCallContext;
 import org.apache.polaris.core.PolarisDiagnostics;
 import org.apache.polaris.core.StructuredLogKeys;
 import org.apache.polaris.core.auth.AuthorizationBatchRequest;
@@ -112,11 +119,13 @@ import org.apache.polaris.core.connection.ConnectionConfigInfoDpo;
 import org.apache.polaris.core.connection.ConnectionType;
 import org.apache.polaris.core.credentials.PolarisCredentialManager;
 import org.apache.polaris.core.entity.CatalogEntity;
+import org.apache.polaris.core.entity.PolarisBaseEntity;
 import org.apache.polaris.core.entity.PolarisEntity;
 import org.apache.polaris.core.entity.PolarisEntitySubType;
 import org.apache.polaris.core.entity.PolarisEntityType;
 import org.apache.polaris.core.entity.table.IcebergTableLikeEntity;
 import org.apache.polaris.core.persistence.PolarisResolvedPathWrapper;
+import org.apache.polaris.core.persistence.RetryOnConcurrencyException;
 import org.apache.polaris.core.persistence.TransactionWorkspaceMetaStoreManager;
 import org.apache.polaris.core.persistence.dao.entity.EntitiesResult;
 import org.apache.polaris.core.persistence.dao.entity.EntityWithPath;
@@ -130,6 +139,9 @@ import org.apache.polaris.core.storage.PolarisStorageActions;
 import org.apache.polaris.core.storage.StorageAccessConfig;
 import org.apache.polaris.core.storage.StorageUtil;
 import org.apache.polaris.immutables.PolarisImmutable;
+import org.apache.polaris.persistence.relational.jdbc.DatasourceOperations;
+import org.apache.polaris.persistence.relational.jdbc.JdbcBasePersistenceImpl;
+import org.apache.polaris.persistence.relational.jdbc.JdbcTransactionPersistence;
 import org.apache.polaris.service.catalog.AccessDelegationMode;
 import org.apache.polaris.service.catalog.AccessDelegationModeResolver;
 import org.apache.polaris.service.catalog.CatalogPrefixParser;
@@ -147,6 +159,8 @@ import org.apache.polaris.service.idempotency.IdempotencyRequestContext;
 import org.apache.polaris.service.metrics.IcebergMetricsReporter;
 import org.apache.polaris.service.metrics.MetricType;
 import org.apache.polaris.service.metrics.MetricsReportEnvelope;
+import org.apache.polaris.service.transaction.TransactionSchemaSupport;
+import org.apache.polaris.service.transaction.TransactionService;
 import org.apache.polaris.service.types.NotificationRequest;
 import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
@@ -200,6 +214,19 @@ public abstract class IcebergCatalogHandler extends CatalogHandler implements Au
   protected abstract AccessDelegationModeResolver accessDelegationModeResolver();
 
   protected abstract IdempotencyRequestContext idempotencyRequestContext();
+
+  /** JDBC persistence for multi-table transactions; absent where transactions are not available. */
+  protected abstract @Nullable Instance<DataSource> jdbcDataSource();
+
+  protected abstract @Nullable Instance<DatasourceOperations> datasourceOperations();
+
+  /** Whether the JDBC beans multi-table transactions need are present and resolvable. */
+  private boolean transactionJdbcResolvable() {
+    return jdbcDataSource() != null
+        && jdbcDataSource().isResolvable()
+        && datasourceOperations() != null
+        && datasourceOperations().isResolvable();
+  }
 
   // Catalog instance will be initialized after authorizing resolver successfully resolves
   // the catalog entity.
@@ -890,6 +917,18 @@ public abstract class IcebergCatalogHandler extends CatalogHandler implements Au
   }
 
   /**
+   * Returns the numeric entity ID (as a string) for the given table. The result matches the {@code
+   * table_uuid} column in {@code committed_table_snapshots}. Requires that the table has already
+   * been loaded (i.e. the resolution manifest is populated) — call {@link
+   * #loadTable(TableIdentifier, Optional)} first.
+   */
+  public String resolveTableEntityId(TableIdentifier tableIdentifier) {
+    PolarisResolvedPathWrapper target =
+        resolutionManifest.getResolvedPath(ResolvedPathKey.ofTableLike(tableIdentifier));
+    return String.valueOf(target.getRawLeafEntity().getId());
+  }
+
+  /**
    * Resolve the table entity from persistence for idempotency replay, or {@code null} if it does
    * not exist.
    *
@@ -1158,12 +1197,176 @@ public abstract class IcebergCatalogHandler extends CatalogHandler implements Au
     }
   }
 
+  /**
+   * Returns a {@link JdbcTransactionPersistence} for the current catalog and realm if JDBC
+   * persistence is active <i>and</i> the live schema contains the transaction tables, or {@code
+   * null} if not (e.g. in-memory or NoSQL deployments, or a dialect/schema version without v5).
+   */
+  @Nullable
+  private JdbcTransactionPersistence buildJdbcTransactionPersistenceIfActive() {
+    if (!transactionJdbcResolvable() || !TransactionSchemaSupport.isSupported(callContext())) {
+      return null;
+    }
+    try {
+      return new JdbcTransactionPersistence(
+          jdbcDataSource().get(),
+          datasourceOperations().get().getDatabaseType(),
+          realmContext().getRealmIdentifier(),
+          getResolvedCatalogEntity().getId());
+    } catch (InactiveBeanException e) {
+      return null;
+    }
+  }
+
+  /**
+   * Commits a batch of buffered entity updates and records their {@code committed_table_snapshots}
+   * rows. When the metastore is JDBC-backed, the entity pointer swaps, the shared {@code
+   * commit_scn} allocation, and the CTS inserts all happen in <b>one</b> JDBC transaction (via
+   * {@link JdbcBasePersistenceImpl#writeEntitiesWithSnapshotRecords}), so all tables become visible
+   * at a single atomic commit point with a monotonic commit stamp. Otherwise it falls back to the
+   * generic {@code updateEntitiesPropertiesIfNotChanged} plus a best-effort CTS insert per table.
+   * {@code failureContext} is used only in the batch-commit error message.
+   */
+  private void finalizeEntitiesWithCommittedSnapshots(
+      List<EntityWithPath> pending, String failureContext) {
+    if (pending.isEmpty()) {
+      return;
+    }
+    PolarisCallContext ctx = callContext().getPolarisCallContext();
+    JdbcTransactionPersistence jdbcTxn = buildJdbcTransactionPersistenceIfActive();
+
+    // CTS templates (scn assigned later) for every Iceberg table entity with a metadata location.
+    List<JdbcTransactionPersistence.CommittedTableSnapshotRow> ctsTemplates = new ArrayList<>();
+    for (EntityWithPath ewp : pending) {
+      if (ewp.entity().getSubTypeCode() == PolarisEntitySubType.ICEBERG_TABLE.getCode()) {
+        IcebergTableLikeEntity tableEntity = new IcebergTableLikeEntity(ewp.entity());
+        String metadataLocation = tableEntity.getMetadataLocation();
+        if (metadataLocation != null) {
+          ctsTemplates.add(
+              new JdbcTransactionPersistence.CommittedTableSnapshotRow(
+                  tableEntity.getId() + "",
+                  JdbcTransactionPersistence.UNASSIGNED_SCN,
+                  null,
+                  metadataLocation));
+        }
+      }
+    }
+
+    if (jdbcTxn != null && ctx.getMetaStore() instanceof JdbcBasePersistenceImpl jdbc) {
+      // Atomic path: entity swaps + shared commit_scn + CTS rows in one JDBC transaction.
+      List<PolarisBaseEntity> updated = new ArrayList<>(pending.size());
+      List<PolarisBaseEntity> originals = new ArrayList<>(pending.size());
+      long now = System.currentTimeMillis();
+      for (EntityWithPath ewp : pending) {
+        PolarisBaseEntity original = ewp.entity();
+        long updateTs = Math.max(now, original.getCreateTimestamp());
+        PolarisBaseEntity prepared =
+            new PolarisBaseEntity.Builder(original)
+                .lastUpdateTimestamp(updateTs)
+                .entityVersion(original.getEntityVersion() + 1)
+                .build();
+        originals.add(original);
+        updated.add(prepared);
+      }
+      try {
+        jdbc.writeEntitiesWithSnapshotRecords(ctx, updated, originals, ctsTemplates, jdbcTxn);
+      } catch (RetryOnConcurrencyException e) {
+        throw new CommitFailedException(
+            "%s failed: an entity was concurrently modified: %s", failureContext, e.getMessage());
+      }
+      return;
+    }
+
+    // Fallback path: generic batch entity commit, then best-effort CTS inserts (own transactions).
+    EntitiesResult result = metaStoreManager().updateEntitiesPropertiesIfNotChanged(ctx, pending);
+    if (!result.isSuccess()) {
+      throw new CommitFailedException(
+          "%s failed with status: %s, extraInfo: %s",
+          failureContext, result.getReturnStatus(), result.getExtraInformation());
+    }
+    if (jdbcTxn != null) {
+      for (JdbcTransactionPersistence.CommittedTableSnapshotRow tmpl : ctsTemplates) {
+        try {
+          jdbcTxn.insertCommittedTableSnapshotRow(tmpl);
+        } catch (java.sql.SQLException e) {
+          LOGGER.warn(
+              "Failed to record committed_table_snapshots for table {} during {} finalize;"
+                  + " snapshot reads may miss this commit: {}",
+              tmpl.tableUuid(),
+              failureContext,
+              e.getMessage());
+        }
+      }
+    }
+  }
+
+  public TransactionService newTransactionServiceForCatalog() {
+    if (!transactionJdbcResolvable()) {
+      throw new ServiceUnavailableException(
+          "Multi-table transaction JDBC persistence is not available in this deployment");
+    }
+    if (!TransactionSchemaSupport.isSupported(callContext())) {
+      throw new ServiceUnavailableException(
+          "Multi-table transactions require the PostgreSQL relational schema; this deployment's"
+              + " database does not provide the transaction tables");
+    }
+    try {
+      JdbcTransactionPersistence persistence =
+          new JdbcTransactionPersistence(
+              jdbcDataSource().get(),
+              datasourceOperations().get().getDatabaseType(),
+              realmContext().getRealmIdentifier(),
+              getResolvedCatalogEntity().getId());
+      return new TransactionService(persistence);
+    } catch (InactiveBeanException e) {
+      throw new ServiceUnavailableException(
+          "Multi-table transaction JDBC persistence is not available in this deployment: "
+              + e.getMessage());
+    }
+  }
+
+  /**
+   * Loads {@code tableIdentifier} without access delegation: at the read point of {@code
+   * txnSnapshot} if present, otherwise its current version.
+   */
+  public LoadTableResponse loadTable(
+      TableIdentifier tableIdentifier, Optional<String> txnSnapshot) {
+    return loadTable(
+            tableIdentifier,
+            null,
+            null,
+            EnumSet.noneOf(AccessDelegationMode.class),
+            Optional.empty(),
+            txnSnapshot)
+        .orElseThrow();
+  }
+
   public Optional<LoadTableResponse> loadTable(
       TableIdentifier tableIdentifier,
       String snapshots,
       IfNoneMatch ifNoneMatch,
       EnumSet<AccessDelegationMode> delegationModes,
       Optional<String> refreshCredentialsEndpoint) {
+    return loadTable(
+        tableIdentifier,
+        snapshots,
+        ifNoneMatch,
+        delegationModes,
+        refreshCredentialsEndpoint,
+        Optional.empty());
+  }
+
+  /**
+   * As {@link #loadTable(TableIdentifier, String, IfNoneMatch, EnumSet, Optional)}, at the read
+   * point of {@code txnSnapshot} if present.
+   */
+  public Optional<LoadTableResponse> loadTable(
+      TableIdentifier tableIdentifier,
+      String snapshots,
+      IfNoneMatch ifNoneMatch,
+      EnumSet<AccessDelegationMode> delegationModes,
+      Optional<String> refreshCredentialsEndpoint,
+      Optional<String> txnSnapshot) {
 
     Set<PolarisStorageActions> actionsRequested =
         authorizeLoadTable(
@@ -1176,7 +1379,8 @@ public abstract class IcebergCatalogHandler extends CatalogHandler implements Au
         ifNoneMatch,
         actionsRequested,
         resolvedMode,
-        refreshCredentialsEndpoint);
+        refreshCredentialsEndpoint,
+        txnSnapshot);
   }
 
   private Optional<LoadTableResponse> loadTableWithResolvedAuthorization(
@@ -1185,8 +1389,11 @@ public abstract class IcebergCatalogHandler extends CatalogHandler implements Au
       IfNoneMatch ifNoneMatch,
       Set<PolarisStorageActions> actionsRequested,
       AccessDelegationMode resolvedMode,
-      Optional<String> refreshCredentialsEndpoint) {
-    if (ifNoneMatch != null) {
+      Optional<String> refreshCredentialsEndpoint,
+      Optional<String> txnSnapshot) {
+    boolean txnScopedRead = txnSnapshot.map(s -> s != null && !s.isBlank()).orElse(false);
+
+    if (ifNoneMatch != null && !txnScopedRead) {
       // Perform freshness-aware table loading if caller specified ifNoneMatch.
       IcebergTableLikeEntity tableEntity = getTableEntity(tableIdentifier);
       if (tableEntity == null || tableEntity.getMetadataLocation() == null) {
@@ -1203,6 +1410,39 @@ public abstract class IcebergCatalogHandler extends CatalogHandler implements Au
         if (ifNoneMatch.anyMatch(tableETag)) {
           return Optional.empty();
         }
+      }
+    }
+
+    if (txnScopedRead) {
+      if (!(baseCatalog instanceof LocalIcebergCatalog icebergCatalog)) {
+        throw new BadRequestException(
+            "txn_snapshot is only supported for native Polaris-managed catalogs");
+      }
+      IcebergTableLikeEntity te = getTableEntity(tableIdentifier);
+      if (te == null) {
+        throw new NoSuchTableException("Table does not exist: %s", tableIdentifier);
+      }
+      String tableUuid = te.getId() + "";
+      TransactionService txnService = newTransactionServiceForCatalog();
+      try {
+        String metadataLocation =
+            txnService.resolveTableMetadataLocation(tableUuid, txnSnapshot.get()).orElse(null);
+        if (metadataLocation != null) {
+          TableMetadata tableMetadata =
+              icebergCatalog.readTableMetadataAtLocation(tableIdentifier, metadataLocation);
+          LoadTableResponse response =
+              buildLoadTableResponseWithDelegationCredentials(
+                      tableIdentifier,
+                      tableMetadata,
+                      resolvedMode,
+                      actionsRequested,
+                      refreshCredentialsEndpoint)
+                  .build();
+          return Optional.of(filterResponseToSnapshots(response, snapshots));
+        }
+      } catch (SQLException e) {
+        throw new ServiceFailureException(
+            e, "Transaction snapshot resolution failed for table %s", tableIdentifier);
       }
     }
 
@@ -1425,6 +1665,44 @@ public abstract class IcebergCatalogHandler extends CatalogHandler implements Au
     return null;
   }
 
+  /**
+   * Throws unless the caller may move and drop this table's refs, which is what a transaction does
+   * to it (attempt branches, and the parent COMMIT's fast-forward of main). Lets CREATE
+   * SUBTRANSACTION fail fast, instead of at the final publish after the workers have run. The
+   * commit itself is still authorized again by {@link #updateTable} / {@link #commitTransaction}.
+   */
+  public void authorizeRefUpdates(TableIdentifier tableIdentifier) {
+    ensureResolutionManifestForTable(tableIdentifier);
+    AuthorizationState authorizationState = new AuthorizationState(resolutionManifest);
+    authorizer()
+        .resolveAuthorizationInputs(
+            authorizationState,
+            new AuthorizationRequest(
+                polarisPrincipal(),
+                List.of(
+                    new SingleTargetAuthorizationIntent(
+                        PolarisAuthorizableOperation.UPDATE_TABLE,
+                        PolarisSecurableMapper.tableLike(catalogName(), tableIdentifier)))));
+    UpdateTableRequest probe =
+        UpdateTableRequest.create(
+            tableIdentifier,
+            List.of(),
+            List.of(
+                new MetadataUpdate.SetSnapshotRef(
+                    SnapshotRef.MAIN_BRANCH,
+                    0L,
+                    org.apache.iceberg.SnapshotRefType.BRANCH,
+                    null,
+                    null,
+                    null),
+                new MetadataUpdate.RemoveSnapshotRef("branch")));
+    authorizeBasicTableLikeOperationsOrThrow(
+        authorizationState,
+        getUpdateTableAuthorizableOperations(probe, getResolvedCatalogEntity()),
+        PolarisEntitySubType.ICEBERG_TABLE,
+        tableIdentifier);
+  }
+
   public LoadTableResponse updateTableForStagedCreate(
       TableIdentifier tableIdentifier, UpdateTableRequest request) {
     PolarisAuthorizableOperation op = PolarisAuthorizableOperation.UPDATE_TABLE_FOR_STAGED_CREATE;
@@ -1603,19 +1881,12 @@ public abstract class IcebergCatalogHandler extends CatalogHandler implements Au
 
       List<EntityWithPath> pendingUpdates = transactionMetaStoreManager.getPendingUpdates();
       persistenceAttempted = true;
-      EntitiesResult result =
-          metaStoreManager()
-              .updateEntitiesPropertiesIfNotChanged(
-                  callContext().getPolarisCallContext(), pendingUpdates);
-      if (!result.isSuccess()) {
-        // TODO: Retries on failure
-        throw new CommitFailedException(
-            "Transaction commit failed with status: %s, extraInfo: %s",
-            result.getReturnStatus(), result.getExtraInformation());
-      }
+      // Commit the collected updates atomically and record committed_table_snapshots rows with a
+      // shared commit_scn in the same transaction (when JDBC-backed).
+      finalizeEntitiesWithCommittedSnapshots(pendingUpdates, "Transaction commit");
     } catch (RuntimeException e) {
-      // No catalog entity is persisted until updateEntitiesPropertiesIfNotChanged is reached, so a
-      // failure before it leaves a definite orphan whatever its type. Once it has been attempted,
+      // No catalog entity is persisted until finalizeEntitiesWithCommittedSnapshots is reached, so
+      // a failure before it leaves a definite orphan whatever its type. Once it has been attempted,
       // only delete on known failures: an ambiguous outcome must leave the files in place. Same
       // rule as doCommit.
       if (!persistenceAttempted || LocalIcebergCatalog.shouldCleanupMetadataOnCommitFailure(e)) {
@@ -1970,7 +2241,8 @@ public abstract class IcebergCatalogHandler extends CatalogHandler implements Au
                 null,
                 actionsRequested,
                 resolvedMode,
-                refreshCredentialsEndpoint)
+                refreshCredentialsEndpoint,
+                Optional.empty())
             .orElseThrow();
     return ImmutableLoadCredentialsResponse.builder()
         .credentials(loadTableResponse.credentials())

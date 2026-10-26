@@ -35,6 +35,7 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.sql.SQLException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -110,6 +111,7 @@ import org.apache.polaris.core.context.CallContext;
 import org.apache.polaris.core.entity.CatalogEntity;
 import org.apache.polaris.core.entity.LocationBasedEntity;
 import org.apache.polaris.core.entity.NamespaceEntity;
+import org.apache.polaris.core.entity.PolarisBaseEntity;
 import org.apache.polaris.core.entity.PolarisEntity;
 import org.apache.polaris.core.entity.PolarisEntityConstants;
 import org.apache.polaris.core.entity.PolarisEntitySubType;
@@ -121,6 +123,7 @@ import org.apache.polaris.core.exceptions.PolarisServiceUnavailableException;
 import org.apache.polaris.core.persistence.PersistenceCommitStateUnknownException;
 import org.apache.polaris.core.persistence.PolarisMetaStoreManager;
 import org.apache.polaris.core.persistence.PolarisResolvedPathWrapper;
+import org.apache.polaris.core.persistence.RetryOnConcurrencyException;
 import org.apache.polaris.core.persistence.TransactionWorkspaceMetaStoreManager;
 import org.apache.polaris.core.persistence.dao.entity.BaseResult;
 import org.apache.polaris.core.persistence.dao.entity.DropEntityResult;
@@ -138,6 +141,9 @@ import org.apache.polaris.core.storage.PolarisStorageConfigurationInfo;
 import org.apache.polaris.core.storage.StorageAccessConfig;
 import org.apache.polaris.core.storage.StorageLocation;
 import org.apache.polaris.core.storage.StorageUtil;
+import org.apache.polaris.persistence.relational.jdbc.JdbcBasePersistenceImpl;
+import org.apache.polaris.persistence.relational.jdbc.JdbcTransactionPersistence;
+import org.apache.polaris.persistence.relational.jdbc.JdbcTransactionPersistence.CommittedTableSnapshotRow;
 import org.apache.polaris.service.catalog.SupportsNotifications;
 import org.apache.polaris.service.catalog.common.CatalogUtils;
 import org.apache.polaris.service.catalog.common.LocationOverlapValidator;
@@ -216,6 +222,9 @@ public class LocalIcebergCatalog extends BaseMetastoreViewCatalog
   private Consumer<MetadataFileCleanup> deleteRemovedMetadataFiles =
       MetadataFileCleanup::deleteRemovedMetadataFiles;
 
+  /** Optional JDBC bridge for {@code committed_table_snapshots} (schema version 7). */
+  @Nullable private JdbcTransactionPersistence jdbcTransactionPersistence;
+
   /**
    * @param callContext the current CallContext
    * @param resolvedEntityView accessor to resolved entity paths that have been pre-vetted to ensure
@@ -287,6 +296,170 @@ public class LocalIcebergCatalog extends BaseMetastoreViewCatalog
   @Override
   public String name() {
     return catalogName;
+  }
+
+  /** JDBC persistence for recording committed Iceberg snapshots (schema version 7). */
+  public void setJdbcTransactionPersistence(
+      @Nullable JdbcTransactionPersistence jdbcTransactionPersistence) {
+    this.jdbcTransactionPersistence = jdbcTransactionPersistence;
+  }
+
+  /**
+   * Reads table metadata JSON from {@code metadataLocation} using this catalog's configured {@link
+   * FileIO} and resolved storage path (for example, {@code loadTable?txn_snapshot=} resolution).
+   */
+  public TableMetadata readTableMetadataAtLocation(
+      TableIdentifier tableIdentifier, String metadataLocation) {
+    PolarisResolvedPathWrapper resolvedStorage =
+        CatalogUtils.findResolvedStorageEntity(resolvedEntityView, tableIdentifier);
+    validateLocationForTableLike(tableIdentifier, metadataLocation, resolvedStorage);
+    String locationDir = metadataLocation.substring(0, metadataLocation.lastIndexOf("/"));
+    FileIO fileIO =
+        loadFileIOForTableLike(
+            tableIdentifier,
+            Set.of(locationDir),
+            resolvedStorage,
+            new HashMap<>(tableDefaultProperties),
+            Set.of(PolarisStorageActions.READ, PolarisStorageActions.LIST));
+    return TableMetadataParser.read(fileIO, metadataLocation);
+  }
+
+  private void maybeRecordCommittedSnapshot(
+      TableIdentifier tableIdentifier,
+      String tableUuid,
+      TableMetadata metadata,
+      String metadataLocation) {
+    if (jdbcTransactionPersistence == null) {
+      return;
+    }
+    try {
+      Long icebergSnapshotId =
+          metadata.currentSnapshot() != null ? metadata.currentSnapshot().snapshotId() : null;
+      // Best-effort (non-JDBC-atomic) path: insertCommittedTableSnapshotRow allocates the
+      // commit_scn in its own transaction, so the scn advance and the row are durable together.
+      jdbcTransactionPersistence.insertCommittedTableSnapshotRow(
+          new CommittedTableSnapshotRow(
+              tableUuid,
+              JdbcTransactionPersistence.UNASSIGNED_SCN,
+              icebergSnapshotId,
+              metadataLocation));
+    } catch (SQLException e) {
+      throw new ServiceFailureException(
+          e, "Failed to record committed_table_snapshots row for table %s", tableIdentifier);
+    }
+  }
+
+  /**
+   * Builds a {@link CommittedTableSnapshotRow} <i>template</i> for a table commit and returns it,
+   * or {@code null} if JDBC persistence with the transaction tables is not active. The {@code
+   * commit_scn} is left unassigned ({@link JdbcTransactionPersistence#UNASSIGNED_SCN}); the real
+   * scn is allocated inside the entity-write transaction by {@code writeEntityWithSnapshotRecord}.
+   */
+  @Nullable
+  private CommittedTableSnapshotRow buildSnapshotRowIfActive(
+      String tableUuid, TableMetadata metadata, String metadataLocation) {
+    if (jdbcTransactionPersistence == null) {
+      return null;
+    }
+    Long icebergSnapshotId =
+        metadata.currentSnapshot() != null ? metadata.currentSnapshot().snapshotId() : null;
+    return new CommittedTableSnapshotRow(
+        tableUuid, JdbcTransactionPersistence.UNASSIGNED_SCN, icebergSnapshotId, metadataLocation);
+  }
+
+  /**
+   * Creates a new table entity and inserts the {@code committed_table_snapshots} row in a single
+   * JDBC transaction when JDBC persistence with the transaction tables is active.
+   *
+   * <p>Falls back to the standard {@link #createTableLike(TableIdentifier, PolarisEntity,
+   * PolarisResolvedPathWrapper)} + {@link #maybeRecordCommittedSnapshot} path when JDBC is
+   * unavailable.
+   */
+  private void createTableLikeWithAtomicSnapshot(
+      TableIdentifier identifier,
+      IcebergTableLikeEntity entity,
+      PolarisResolvedPathWrapper resolvedParent,
+      TableMetadata metadata,
+      String newLocation) {
+    CommittedTableSnapshotRow snapshotRow =
+        buildSnapshotRowIfActive(entity.getId() + "", metadata, newLocation);
+    boolean inWorkspace = getMetaStoreManager() instanceof TransactionWorkspaceMetaStoreManager;
+    if (snapshotRow == null
+        || !(getCurrentPolarisContext().getMetaStore() instanceof JdbcBasePersistenceImpl jdbc)
+        || inWorkspace) {
+      createTableLike(identifier, entity, resolvedParent);
+      if (!inWorkspace) {
+        maybeRecordCommittedSnapshot(identifier, entity.getId() + "", metadata, newLocation);
+      }
+      return;
+    }
+    // Prepare the entity the same way AtomicOperationMetaStoreManager.persistNewEntity does.
+    long now = Math.max(System.currentTimeMillis(), entity.getCreateTimestamp());
+    IcebergTableLikeEntity prepared =
+        new IcebergTableLikeEntity.Builder(entity)
+            .setParentId(
+                entity.getParentId() > 0
+                    ? entity.getParentId()
+                    : resolvedParent.getRawLeafEntity().getId())
+            .build();
+    prepared =
+        new IcebergTableLikeEntity(
+            new PolarisBaseEntity.Builder(prepared).lastUpdateTimestamp(now).build());
+    try {
+      jdbc.writeEntityWithSnapshotRecord(
+          getCurrentPolarisContext(), prepared, null, snapshotRow, jdbcTransactionPersistence);
+    } catch (RetryOnConcurrencyException e) {
+      throw new CommitConflictException(
+          "Failed to create table %s because it was concurrently modified", identifier);
+    }
+  }
+
+  /**
+   * Updates an existing table entity and inserts the {@code committed_table_snapshots} row in a
+   * single JDBC transaction when JDBC persistence with the transaction tables is active.
+   *
+   * <p>Falls back to the standard {@link #updateTableLike} + {@link #maybeRecordCommittedSnapshot}
+   * path when JDBC is unavailable.
+   */
+  private void updateTableLikeWithAtomicSnapshot(
+      TableIdentifier identifier,
+      IcebergTableLikeEntity entity,
+      IcebergTableLikeEntity originalEntity,
+      TableMetadata metadata,
+      String newLocation) {
+    String tableUuid = entity.getId() + "";
+    CommittedTableSnapshotRow snapshotRow =
+        buildSnapshotRowIfActive(tableUuid, metadata, newLocation);
+    boolean inWorkspace = getMetaStoreManager() instanceof TransactionWorkspaceMetaStoreManager;
+    if (snapshotRow == null
+        || !(getCurrentPolarisContext().getMetaStore() instanceof JdbcBasePersistenceImpl jdbc)
+        || inWorkspace) {
+      updateTableLike(identifier, entity);
+      if (!inWorkspace) {
+        maybeRecordCommittedSnapshot(identifier, tableUuid, metadata, newLocation);
+      }
+      return;
+    }
+    // Prepare the entity the same way AtomicOperationMetaStoreManager.persistEntityAfterChange
+    // does: increment the version and update the timestamp.
+    long now = Math.max(System.currentTimeMillis(), entity.getCreateTimestamp());
+    IcebergTableLikeEntity prepared =
+        new IcebergTableLikeEntity(
+            new PolarisBaseEntity.Builder(entity)
+                .lastUpdateTimestamp(now)
+                .entityVersion(entity.getEntityVersion() + 1)
+                .build());
+    try {
+      jdbc.writeEntityWithSnapshotRecord(
+          getCurrentPolarisContext(),
+          prepared,
+          originalEntity,
+          snapshotRow,
+          jdbcTransactionPersistence);
+    } catch (RetryOnConcurrencyException e) {
+      throw new CommitConflictException(
+          "Failed to update table %s because it was concurrently modified", identifier);
+    }
   }
 
   @VisibleForTesting
@@ -2271,9 +2444,15 @@ public class LocalIcebergCatalog extends BaseMetastoreViewCatalog
 
         persistenceAttempted = true;
         if (null == existingLocation) {
-          createTableLike(tableIdentifier, entity);
+          createTableLikeWithAtomicSnapshot(
+              tableIdentifier,
+              entity,
+              resolveParentForCreate(tableIdentifier),
+              metadata,
+              newLocation);
         } else {
-          updateTableLike(tableIdentifier, entity);
+          updateTableLikeWithAtomicSnapshot(
+              tableIdentifier, entity, existingEntity, metadata, newLocation);
         }
         // We diverge from `BaseMetastoreTableOperations`: only update the in-memory state after
         // the metastore persistence succeeds. If we updated it before and persistence threw,
@@ -3201,6 +3380,20 @@ public class LocalIcebergCatalog extends BaseMetastoreViewCatalog
       validateNoLocationsOverlap(
           to, locations, resolvedNewParent.getRawFullPath(), entity, subType, searchRoot);
     }
+  }
+
+  /**
+   * Resolves the parent namespace path for a new table create, mirroring the logic in {@link
+   * #createTableLike(TableIdentifier, PolarisEntity)}.
+   */
+  private PolarisResolvedPathWrapper resolveParentForCreate(TableIdentifier identifier) {
+    PolarisResolvedPathWrapper resolvedParent =
+        resolvedEntityView.getResolvedPath(ResolvedPathKey.ofNamespace(identifier.namespace()));
+    if (resolvedParent == null) {
+      throw new IllegalStateException(
+          String.format("Failed to fetch resolved parent for TableIdentifier '%s'", identifier));
+    }
+    return resolvedParent;
   }
 
   /**

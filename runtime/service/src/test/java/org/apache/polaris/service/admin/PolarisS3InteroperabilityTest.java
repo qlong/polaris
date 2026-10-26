@@ -187,6 +187,7 @@ public class PolarisS3InteroperabilityTest {
                 null,
                 "ALL",
                 null,
+                null,
                 services.realmContext(),
                 services.securityContext())) {
       return response.readEntity(LoadTableResponse.class);

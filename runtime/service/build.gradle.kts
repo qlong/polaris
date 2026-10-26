@@ -33,7 +33,8 @@ dependencies {
   implementation(project(":polaris-extensions-metrics-reports-api"))
   implementation(project(":polaris-extensions-metrics-reports-spi"))
 
-  runtimeOnly(project(":polaris-relational-jdbc"))
+  // Compile-time: transaction extension (JdbcTransactionPersistence, schema types)
+  implementation(project(":polaris-relational-jdbc"))
 
   implementation(project(":polaris-runtime-defaults"))
   implementation(project(":polaris-runtime-common"))
@@ -201,6 +202,7 @@ dependencies {
   testFixturesImplementation(project(":polaris-api-management-service"))
   testFixturesImplementation(project(":polaris-api-iceberg-service"))
   testFixturesImplementation(project(":polaris-api-catalog-service"))
+  testFixturesImplementation(project(":polaris-relational-jdbc"))
 
   testFixturesImplementation(libs.jakarta.enterprise.cdi.api)
   testFixturesImplementation(libs.jakarta.annotation.api)

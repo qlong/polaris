@@ -170,6 +170,7 @@ public class FileIOExceptionsTest {
                 null,
                 "ALL",
                 null,
+                null,
                 services.realmContext(),
                 services.securityContext());
     res.close();

@@ -27,7 +27,7 @@ CREATE TABLE IF NOT EXISTS version (
 -- CockroachDB scripts. Overwriting would let bootstrap stamp an older, unmigrated database as the
 -- current version and defeat the schema-compatibility check.
 INSERT INTO version (version_key, version_value)
-    SELECT 'version', 6
+    SELECT 'version', 7
     WHERE NOT EXISTS (SELECT 1 FROM version WHERE version_key = 'version');
 
 -- H2 supports COMMENT, but some modes may ignore it
@@ -268,3 +268,137 @@ CREATE INDEX IF NOT EXISTS idx_commit_report_timestamp ON commit_metrics_report(
 
 -- Index for query lookups by catalog_id and table_id
 CREATE INDEX IF NOT EXISTS idx_commit_report_lookup ON commit_metrics_report(realm_id, catalog_id, table_id, timestamp_ms);
+
+-- ===========================================================================
+-- Multi-table transactions (schema version 7)
+-- ===========================================================================
+
+-- Monotone sequence for begin-time identity: txn_id, txn_snapshot_id, op_id.
+-- Does NOT feed commit stamps; commit_scn uses the transactional commit_scn_counter
+-- (a non-transactional sequence cannot be monotonic in true commit order).
+CREATE SEQUENCE IF NOT EXISTS txn_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO CYCLE;
+
+CREATE TABLE IF NOT EXISTS transactions (
+    txn_id          BIGINT PRIMARY KEY,
+    parent_txn_id   BIGINT,
+    realm_id        TEXT NOT NULL,
+    catalog_id      BIGINT NOT NULL,
+    txn_token       TEXT NOT NULL,
+    owner_principal TEXT NOT NULL,
+    status          SMALLINT NOT NULL DEFAULT 0,
+    isolation       TEXT NOT NULL DEFAULT 'REPEATABLE_READ',
+    txn_snapshot_id BIGINT,
+    started_at      TIMESTAMP NOT NULL DEFAULT now(),
+    expires_at      TIMESTAMP NOT NULL,
+    ended_at        TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_txns_realm_status
+    ON transactions (realm_id, catalog_id, status, expires_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_txns_token
+    ON transactions (txn_token);
+
+-- subtransactions: one worker's share of a transaction, over 1..N tables. Each attempt writes on
+-- its own Iceberg branch; the first attempt to commit wins. See postgres/schema-v5.sql for notes.
+-- status: 0=OPEN, 1=STAGED, 2=ABORTED.
+CREATE TABLE IF NOT EXISTS subtransactions (
+    subtxn_id    BIGINT PRIMARY KEY,
+    txn_id       BIGINT NOT NULL,
+    realm_id     TEXT NOT NULL,
+    catalog_id   BIGINT NOT NULL,
+    name         TEXT,
+    subtxn_token TEXT NOT NULL,
+    status       SMALLINT NOT NULL DEFAULT 0,
+    attempt      INT NOT NULL DEFAULT 1,
+    created_at   TIMESTAMP NOT NULL DEFAULT now(),
+    expires_at   TIMESTAMP NOT NULL,
+    ended_at     TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_subtxns_txn
+    ON subtransactions (txn_id, status);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_subtxns_token
+    ON subtransactions (subtxn_token);
+
+-- transaction_operations: one table of a subtransaction (base snapshot S0, winning branch).
+-- H2 has no partial indexes, so "one live owner per table" is enforced in code only.
+CREATE TABLE IF NOT EXISTS transaction_operations (
+    op_id                         BIGINT PRIMARY KEY,
+    txn_id                        BIGINT NOT NULL,
+    subtxn_id                     BIGINT NOT NULL,
+    realm_id                      TEXT NOT NULL,
+    catalog_id                    BIGINT NOT NULL,
+    table_uuid                    TEXT NOT NULL,
+    table_entity_id               TEXT,
+    base_snapshot_id              BIGINT,
+    status                        SMALLINT NOT NULL DEFAULT 0,
+    branch_name                   TEXT,
+    branch_head_snapshot_id       BIGINT,
+    created_at                    TIMESTAMP NOT NULL DEFAULT now(),
+    expires_at                    TIMESTAMP NOT NULL,
+    ended_at                      TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_ops_txn
+    ON transaction_operations (txn_id, status);
+CREATE INDEX IF NOT EXISTS idx_ops_subtxn
+    ON transaction_operations (subtxn_id, status);
+
+CREATE TABLE IF NOT EXISTS txn_snapshots (
+    txn_snapshot_id BIGINT PRIMARY KEY,
+    realm_id        TEXT NOT NULL,
+    catalog_id      BIGINT NOT NULL,
+    read_point      BIGINT NOT NULL,   -- commit high-water-mark at snapshot time; sole visibility bound
+    created_at      TIMESTAMP NOT NULL DEFAULT now(),
+    expires_at      TIMESTAMP NOT NULL,
+    released_at     TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_snapshots_realm_expires
+    ON txn_snapshots (realm_id, catalog_id, expires_at);
+
+CREATE SEQUENCE IF NOT EXISTS cts_id_seq START WITH 1 INCREMENT BY 1;
+
+CREATE TABLE IF NOT EXISTS committed_table_snapshots (
+    id                  BIGINT NOT NULL DEFAULT (NEXT VALUE FOR cts_id_seq),
+    realm_id            TEXT NOT NULL,
+    catalog_id          BIGINT NOT NULL,
+    table_uuid          TEXT NOT NULL,
+    commit_scn          BIGINT NOT NULL,   -- from commit_scn_counter (transactional)
+    iceberg_snapshot_id BIGINT,
+    metadata_location   TEXT NOT NULL,
+    committed_at        TIMESTAMP NOT NULL DEFAULT now(),
+    PRIMARY KEY (id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_cts_table_txn
+    ON committed_table_snapshots (realm_id, catalog_id, table_uuid, commit_scn);
+CREATE INDEX IF NOT EXISTS idx_cts_txn
+    ON committed_table_snapshots (commit_scn);
+
+-- Supports read_floor: MAX(commit_scn) over rows older than (now - lease - skew), by catalog.
+CREATE INDEX IF NOT EXISTS idx_cts_committed_at
+    ON committed_table_snapshots (realm_id, catalog_id, committed_at);
+
+-- Per-(realm, catalog) transactional commit clock. Allocated as
+-- `UPDATE ... SET scn = scn + 1` inside the commit transaction; the row lock is
+-- held until commit, so commit_scn order == commit order. See postgres schema
+-- and multi-table-transaction-design.md (§ Why a single read_point).
+CREATE TABLE IF NOT EXISTS commit_scn_counter (
+    realm_id   TEXT NOT NULL,
+    catalog_id BIGINT NOT NULL,
+    scn        BIGINT NOT NULL DEFAULT 0,
+    updated_at TIMESTAMP NOT NULL DEFAULT now(),
+    PRIMARY KEY (realm_id, catalog_id)
+);
+
+CREATE TABLE IF NOT EXISTS txn_watermark (
+    realm_id         TEXT NOT NULL,
+    catalog_id       BIGINT NOT NULL,
+    watermark_txn_id BIGINT NOT NULL DEFAULT 0,
+    updated_at       TIMESTAMP NOT NULL DEFAULT now(),
+    PRIMARY KEY (realm_id, catalog_id)
+);

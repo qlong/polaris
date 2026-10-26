@@ -408,6 +408,7 @@ public class IcebergRestCatalogEventServiceDelegator
       String ifNoneMatchString,
       String snapshots,
       String referencedBy,
+      String txnSnapshot,
       RealmContext realmContext,
       SecurityContext securityContext) {
     String catalogName = prefixParser.prefixToCatalogName(prefix);
@@ -436,6 +437,7 @@ public class IcebergRestCatalogEventServiceDelegator
             ifNoneMatchString,
             snapshots,
             referencedBy,
+            txnSnapshot,
             realmContext,
             securityContext);
     if (polarisEventDispatcher.hasListeners(PolarisEventType.AFTER_LOAD_TABLE)) {

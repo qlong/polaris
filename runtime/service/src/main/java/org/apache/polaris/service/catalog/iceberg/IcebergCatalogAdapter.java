@@ -331,6 +331,7 @@ public class IcebergCatalogAdapter
       String ifNoneMatchString,
       String snapshots,
       String referencedBy,
+      String txnSnapshot,
       RealmContext realmContext,
       SecurityContext securityContext) {
     EnumSet<AccessDelegationMode> delegationModes =
@@ -345,6 +346,8 @@ public class IcebergCatalogAdapter
       throw new BadRequestException("If-None-Match may not take the value of '*'");
     }
 
+    Optional<String> txnSnapOpt = Optional.ofNullable(txnSnapshot).filter(s -> !s.isBlank());
+
     return withCatalog(
         securityContext,
         prefix,
@@ -355,7 +358,8 @@ public class IcebergCatalogAdapter
                   snapshots,
                   ifNoneMatch,
                   delegationModes,
-                  Optional.of(getRefreshCredentialsEndpoint(prefix, tableIdentifier)));
+                  Optional.of(getRefreshCredentialsEndpoint(prefix, tableIdentifier)),
+                  txnSnapOpt);
 
           if (response.isEmpty()) {
             return Response.notModified().build();

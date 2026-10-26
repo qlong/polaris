@@ -35,6 +35,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.function.Predicate;
 import java.util.stream.Stream;
+import javax.sql.DataSource;
 import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.MetadataUpdate;
@@ -95,6 +96,7 @@ import org.apache.polaris.core.entity.CatalogEntity;
 import org.apache.polaris.core.entity.CatalogRoleEntity;
 import org.apache.polaris.core.entity.PolarisPrivilege;
 import org.apache.polaris.core.persistence.resolver.PolarisResolutionManifest;
+import org.apache.polaris.persistence.relational.jdbc.DatasourceOperations;
 import org.apache.polaris.service.admin.PolarisAuthzTestBase;
 import org.apache.polaris.service.admin.PolarisAuthzTestsFactory;
 import org.apache.polaris.service.catalog.AccessDelegationMode;
@@ -1172,6 +1174,23 @@ public abstract class AbstractIcebergCatalogHandlerAuthzTest extends PolarisAuth
   }
 
   @TestFactory
+  Stream<DynamicNode> testAuthorizeRefUpdatesPrivileges() {
+    // CREATE SUBTRANSACTION's fail-fast check must accept exactly the principals that may move a
+    // table's main and drop a branch, which is what the coordinator's COMMIT does. Setting a ref
+    // alone is not enough: publish also removes the attempt branch.
+    return authzTestsBuilder("authorizeRefUpdates")
+        .action(() -> newHandler().authorizeRefUpdates(TABLE_NS1A_2))
+        .shouldPassWith(PolarisPrivilege.TABLE_WRITE_PROPERTIES)
+        .shouldPassWith(PolarisPrivilege.TABLE_WRITE_DATA)
+        .shouldPassWith(PolarisPrivilege.TABLE_FULL_METADATA)
+        .shouldPassWith(PolarisPrivilege.CATALOG_MANAGE_CONTENT)
+        .shouldPassWith(PolarisPrivilege.CATALOG_MANAGE_METADATA)
+        .shouldFailWith(PolarisPrivilege.TABLE_READ_DATA)
+        .shouldFailWith(PolarisPrivilege.TABLE_SET_SNAPSHOT_REF)
+        .createTests();
+  }
+
+  @TestFactory
   Stream<DynamicNode> testUpdateTableForStagedCreatePrivileges() {
     // Note: This is kind of cheating by only leaning on the PolarisCatalogHandlerWrapper level
     // of differentiation between updateForStageCreate vs regular update so that we don't need
@@ -2035,6 +2054,13 @@ public abstract class AbstractIcebergCatalogHandlerAuthzTest extends PolarisAuth
   }
 
   private PolarisLocalCatalogFactory createExternalCatalogFactory(String externalCatalog) {
+    @SuppressWarnings("unchecked")
+    Instance<DataSource> jdbcDataSources = Mockito.mock(Instance.class);
+    Mockito.when(jdbcDataSources.isResolvable()).thenReturn(false);
+    @SuppressWarnings("unchecked")
+    Instance<DatasourceOperations> dsOpsInst = Mockito.mock(Instance.class);
+    Mockito.when(dsOpsInst.isResolvable()).thenReturn(false);
+
     return new PolarisLocalCatalogFactory(
         diagServices,
         resolverFactory,
@@ -2057,7 +2083,9 @@ public abstract class AbstractIcebergCatalogHandlerAuthzTest extends PolarisAuth
               public Duration ttl() {
                 return Duration.ofMinutes(5);
               }
-            })) {
+            }),
+        jdbcDataSources,
+        dsOpsInst) {
       @Override
       public Catalog createCatalog(PolarisResolutionManifest resolvedManifest) {
         Catalog catalog = super.createCatalog(resolvedManifest);

@@ -24,6 +24,7 @@ import jakarta.enterprise.inject.Any;
 import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 import java.time.Clock;
+import javax.sql.DataSource;
 import org.apache.polaris.core.PolarisDiagnostics;
 import org.apache.polaris.core.auth.PolarisAuthorizer;
 import org.apache.polaris.core.auth.PolarisPrincipal;
@@ -35,6 +36,7 @@ import org.apache.polaris.core.credentials.PolarisCredentialManager;
 import org.apache.polaris.core.persistence.PolarisMetaStoreManager;
 import org.apache.polaris.core.persistence.resolver.ResolutionManifestFactory;
 import org.apache.polaris.core.persistence.resolver.ResolverFactory;
+import org.apache.polaris.persistence.relational.jdbc.DatasourceOperations;
 import org.apache.polaris.service.catalog.AccessDelegationModeResolver;
 import org.apache.polaris.service.catalog.CatalogPrefixParser;
 import org.apache.polaris.service.catalog.io.StorageAccessConfigProvider;
@@ -67,6 +69,9 @@ public class IcebergCatalogHandlerFactory {
   @Identifier("event-attribute-map")
   MutableAttributeMap eventAttributeMap;
 
+  @Inject Instance<DataSource> jdbcDataSource;
+  @Inject Instance<DatasourceOperations> datasourceOperations;
+
   public IcebergCatalogHandler createHandler(String catalogName, PolarisPrincipal principal) {
     return ImmutableIcebergCatalogHandler.builder()
         .catalogName(catalogName)
@@ -89,6 +94,8 @@ public class IcebergCatalogHandlerFactory {
         .clock(clock)
         .accessDelegationModeResolver(accessDelegationModeResolver)
         .idempotencyRequestContext(idempotencyRequestContext)
+        .jdbcDataSource(jdbcDataSource)
+        .datasourceOperations(datasourceOperations)
         .build();
   }
 }

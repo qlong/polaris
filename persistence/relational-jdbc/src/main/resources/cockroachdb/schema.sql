@@ -34,7 +34,7 @@ CREATE TABLE IF NOT EXISTS version (
     version_value INT4 NOT NULL
 );
 INSERT INTO version (version_key, version_value)
-VALUES ('version', 6)
+VALUES ('version', 7)
 ON CONFLICT (version_key) DO NOTHING;
 COMMENT ON TABLE version IS 'JDBC schema version; updated manually as part of upgrade procedures.';
 

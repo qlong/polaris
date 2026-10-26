@@ -1,0 +1,997 @@
+#
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+#
+
+---
+paths:
+
+  # ---------------------------------------------------------------------------
+  # TxnSnapshot: exportable consistent-read handles
+  # ---------------------------------------------------------------------------
+  /polaris/v1/{prefix}/transaction-snapshots:
+    parameters:
+      - $ref: '../iceberg-rest-catalog-open-api.yaml#/components/parameters/prefix'
+
+    post:
+      tags:
+        - Transaction API
+      summary: Acquire a consistent read snapshot
+      description: >
+        Creates a read snapshot capturing a single read_point (a commit-order cutoff) and
+        returns it as an opaque `txn_snapshot` handle. The caller echoes the handle on subsequent
+        loadTable?txn_snapshot=<handle> calls to get a consistent multi-table view pinned to this
+        read point. Standalone read snapshots hold no server row: they are not addressable by id
+        (no GET/DELETE/renew) and are reclaimed by time-based GC once their lease elapses.
+      operationId: createTransactionSnapshot
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateTransactionSnapshotRequest'
+      responses:
+        200:
+          description: Snapshot acquired
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransactionSnapshot'
+        400:
+          $ref: '../iceberg-rest-catalog-open-api.yaml#/components/responses/BadRequestErrorResponse'
+        401:
+          $ref: '../iceberg-rest-catalog-open-api.yaml#/components/responses/UnauthorizedResponse'
+        403:
+          $ref: '../iceberg-rest-catalog-open-api.yaml#/components/responses/ForbiddenResponse'
+        503:
+          $ref: '../iceberg-rest-catalog-open-api.yaml#/components/responses/ServiceUnavailableResponse'
+        5XX:
+          $ref: '../iceberg-rest-catalog-open-api.yaml#/components/responses/ServerErrorResponse'
+
+  # These by-id endpoints address only write-linked snapshot rows (REPEATABLE_READ transactions).
+  # Standalone read snapshots are handle-only and TTL-reclaimed — they are not addressable here.
+  /polaris/v1/{prefix}/transaction-snapshots/{txn-snapshot-id}:
+    parameters:
+      - $ref: '../iceberg-rest-catalog-open-api.yaml#/components/parameters/prefix'
+      - name: txn-snapshot-id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+
+    get:
+      tags:
+        - Transaction API
+      summary: Get a write-linked transaction snapshot by row ID
+      operationId: getTransactionSnapshot
+      responses:
+        200:
+          description: Snapshot details
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransactionSnapshot'
+        404:
+          description: Not Found - The requested resource does not exist
+          content:
+            application/json:
+              schema:
+                $ref: '../iceberg-rest-catalog-open-api.yaml#/components/schemas/IcebergErrorResponse'
+        401:
+          $ref: '../iceberg-rest-catalog-open-api.yaml#/components/responses/UnauthorizedResponse'
+        403:
+          $ref: '../iceberg-rest-catalog-open-api.yaml#/components/responses/ForbiddenResponse'
+
+    delete:
+      tags:
+        - Transaction API
+      summary: Release a transaction snapshot
+      description: Explicitly releases the snapshot, advancing the watermark sooner.
+      operationId: releaseTransactionSnapshot
+      responses:
+        204:
+          description: Released
+        404:
+          description: Not Found - The requested resource does not exist
+          content:
+            application/json:
+              schema:
+                $ref: '../iceberg-rest-catalog-open-api.yaml#/components/schemas/IcebergErrorResponse'
+        401:
+          $ref: '../iceberg-rest-catalog-open-api.yaml#/components/responses/UnauthorizedResponse'
+        403:
+          $ref: '../iceberg-rest-catalog-open-api.yaml#/components/responses/ForbiddenResponse'
+
+  /polaris/v1/{prefix}/transaction-snapshots/{txn-snapshot-id}/renew:
+    parameters:
+      - $ref: '../iceberg-rest-catalog-open-api.yaml#/components/parameters/prefix'
+      - name: txn-snapshot-id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+
+    post:
+      tags:
+        - Transaction API
+      summary: Renew a transaction snapshot lease
+      operationId: renewTransactionSnapshot
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RenewLeaseRequest'
+      responses:
+        200:
+          description: Renewed snapshot
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransactionSnapshot'
+        404:
+          description: Not Found - The requested resource does not exist
+          content:
+            application/json:
+              schema:
+                $ref: '../iceberg-rest-catalog-open-api.yaml#/components/schemas/IcebergErrorResponse'
+        401:
+          $ref: '../iceberg-rest-catalog-open-api.yaml#/components/responses/UnauthorizedResponse'
+        403:
+          $ref: '../iceberg-rest-catalog-open-api.yaml#/components/responses/ForbiddenResponse'
+
+  # ---------------------------------------------------------------------------
+  # Transactions: full lifecycle (BEGIN / COMMIT / ABORT)
+  # ---------------------------------------------------------------------------
+  /polaris/v1/{prefix}/transactions:
+    parameters:
+      - $ref: '../iceberg-rest-catalog-open-api.yaml#/components/parameters/prefix'
+
+    post:
+      tags:
+        - Transaction API
+      summary: Begin a new multi-table transaction
+      operationId: beginTransaction
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BeginTransactionRequest'
+      responses:
+        200:
+          description: Transaction started
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Transaction'
+        400:
+          $ref: '../iceberg-rest-catalog-open-api.yaml#/components/responses/BadRequestErrorResponse'
+        401:
+          $ref: '../iceberg-rest-catalog-open-api.yaml#/components/responses/UnauthorizedResponse'
+        403:
+          $ref: '../iceberg-rest-catalog-open-api.yaml#/components/responses/ForbiddenResponse'
+        503:
+          $ref: '../iceberg-rest-catalog-open-api.yaml#/components/responses/ServiceUnavailableResponse'
+        5XX:
+          $ref: '../iceberg-rest-catalog-open-api.yaml#/components/responses/ServerErrorResponse'
+
+  /polaris/v1/{prefix}/transactions/{txn-id}:
+    parameters:
+      - $ref: '../iceberg-rest-catalog-open-api.yaml#/components/parameters/prefix'
+      - name: txn-id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+
+    get:
+      tags:
+        - Transaction API
+      summary: Get transaction status
+      operationId: getTransaction
+      responses:
+        200:
+          description: Transaction status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Transaction'
+        404:
+          description: Not Found - The requested resource does not exist
+          content:
+            application/json:
+              schema:
+                $ref: '../iceberg-rest-catalog-open-api.yaml#/components/schemas/IcebergErrorResponse'
+        401:
+          $ref: '../iceberg-rest-catalog-open-api.yaml#/components/responses/UnauthorizedResponse'
+        403:
+          $ref: '../iceberg-rest-catalog-open-api.yaml#/components/responses/ForbiddenResponse'
+
+  /polaris/v1/{prefix}/transactions/{txn-id}/commit:
+    parameters:
+      - $ref: '../iceberg-rest-catalog-open-api.yaml#/components/parameters/prefix'
+      - name: txn-id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+
+    post:
+      tags:
+        - Transaction API
+      summary: Commit a transaction (finalize all subtransactions atomically)
+      description: >
+        Publishes every committed subtransaction's winning attempt branch to main in one atomic
+        multi-table commit (per table: main must still be at the base snapshot and the branch at its
+        frozen head, else 409), then marks the transaction COMMITTED and drops its branches. Refused
+        (400) while any subtransaction is still IN_PROGRESS; aborted subtransactions are skipped. With
+        nothing to publish the transaction just commits. (Single-session writes never reach this
+        endpoint: the client publishes its own branch with the Iceberg REST commitTransaction.)
+      operationId: commitPolarisTransaction
+      parameters:
+        - name: X-Txn-Token
+          in: header
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CommitPolarisTransactionRequest'
+      responses:
+        204:
+          description: Transaction committed — all tables now visible atomically
+        400:
+          $ref: '../iceberg-rest-catalog-open-api.yaml#/components/responses/BadRequestErrorResponse'
+        401:
+          $ref: '../iceberg-rest-catalog-open-api.yaml#/components/responses/UnauthorizedResponse'
+        403:
+          $ref: '../iceberg-rest-catalog-open-api.yaml#/components/responses/ForbiddenResponse'
+        404:
+          description: Not Found - The requested resource does not exist
+          content:
+            application/json:
+              schema:
+                $ref: '../iceberg-rest-catalog-open-api.yaml#/components/schemas/IcebergErrorResponse'
+        409:
+          description: Conflict — concurrent write conflict detected during finalize
+          content:
+            application/json:
+              schema:
+                $ref: '../iceberg-rest-catalog-open-api.yaml#/components/schemas/IcebergErrorResponse'
+        503:
+          $ref: '../iceberg-rest-catalog-open-api.yaml#/components/responses/ServiceUnavailableResponse'
+        5XX:
+          $ref: '../iceberg-rest-catalog-open-api.yaml#/components/responses/ServerErrorResponse'
+
+  /polaris/v1/{prefix}/transactions/{txn-id}/abort:
+    parameters:
+      - $ref: '../iceberg-rest-catalog-open-api.yaml#/components/parameters/prefix'
+      - name: txn-id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+
+    post:
+      tags:
+        - Transaction API
+      summary: Abort a transaction
+      operationId: abortTransaction
+      parameters:
+        - name: X-Txn-Token
+          in: header
+          required: true
+          schema:
+            type: string
+      responses:
+        204:
+          description: Transaction aborted
+        401:
+          $ref: '../iceberg-rest-catalog-open-api.yaml#/components/responses/UnauthorizedResponse'
+        403:
+          $ref: '../iceberg-rest-catalog-open-api.yaml#/components/responses/ForbiddenResponse'
+        404:
+          description: Not Found - The requested resource does not exist
+          content:
+            application/json:
+              schema:
+                $ref: '../iceberg-rest-catalog-open-api.yaml#/components/schemas/IcebergErrorResponse'
+
+  /polaris/v1/{prefix}/transactions/{txn-id}/renew:
+    parameters:
+      - $ref: '../iceberg-rest-catalog-open-api.yaml#/components/parameters/prefix'
+      - name: txn-id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+
+    post:
+      tags:
+        - Transaction API
+      summary: Renew a transaction lease
+      operationId: renewTransaction
+      parameters:
+        - name: X-Txn-Token
+          in: header
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RenewLeaseRequest'
+      responses:
+        200:
+          description: Renewed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Transaction'
+        404:
+          description: Not Found - The requested resource does not exist
+          content:
+            application/json:
+              schema:
+                $ref: '../iceberg-rest-catalog-open-api.yaml#/components/schemas/IcebergErrorResponse'
+        401:
+          $ref: '../iceberg-rest-catalog-open-api.yaml#/components/responses/UnauthorizedResponse'
+        403:
+          $ref: '../iceberg-rest-catalog-open-api.yaml#/components/responses/ForbiddenResponse'
+
+  # ---------------------------------------------------------------------------
+  # Subtransactions: per-table units of work inside a transaction
+  # ---------------------------------------------------------------------------
+  /polaris/v1/{prefix}/transactions/subtransactions/{subtxn-id}:
+    parameters:
+      - $ref: '../iceberg-rest-catalog-open-api.yaml#/components/parameters/prefix'
+      - name: subtxn-id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+
+    get:
+      tags:
+        - Transaction API
+      summary: Get a subtransaction by ID
+      description: >
+        Looks up a subtransaction by its ID and validates ownership via X-Subtxn-Token.
+        Returns the parent transaction, its read snapshot, and the subtransaction's tables with
+        their base snapshots, so that a worker session can enter worker mode without the
+        orchestrator passing those values explicitly.
+      operationId: getSubtransaction
+      parameters:
+        - name: X-Subtxn-Token
+          in: header
+          required: true
+          schema:
+            type: string
+      responses:
+        200:
+          description: Subtransaction details
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Subtransaction'
+        401:
+          $ref: '../iceberg-rest-catalog-open-api.yaml#/components/responses/UnauthorizedResponse'
+        403:
+          $ref: '../iceberg-rest-catalog-open-api.yaml#/components/responses/ForbiddenResponse'
+        404:
+          description: Not Found - The requested resource does not exist
+          content:
+            application/json:
+              schema:
+                $ref: '../iceberg-rest-catalog-open-api.yaml#/components/schemas/IcebergErrorResponse'
+
+  /polaris/v1/{prefix}/transactions/{txn-id}/subtransactions:
+    parameters:
+      - $ref: '../iceberg-rest-catalog-open-api.yaml#/components/parameters/prefix'
+      - name: txn-id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+
+    post:
+      tags:
+        - Transaction API
+      summary: Create a subtransaction for one or more tables
+      description: >
+        Creates a subtransaction (the retry boundary for one worker's share of the work) over one or
+        more tables, recording each table's base snapshot at the transaction's read point. No locks
+        are taken; at most one subtransaction may own a table per transaction (409 otherwise). The
+        caller must hold the privileges the parent COMMIT will need on each table (403 otherwise).
+        Each BEGIN SUBTRANSACTION then starts an attempt on its own branch (see /attempts).
+      operationId: createSubtransaction
+      parameters:
+        - name: X-Txn-Token
+          in: header
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateSubtransactionRequest'
+      responses:
+        200:
+          description: Subtransaction created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Subtransaction'
+        400:
+          $ref: '../iceberg-rest-catalog-open-api.yaml#/components/responses/BadRequestErrorResponse'
+        401:
+          $ref: '../iceberg-rest-catalog-open-api.yaml#/components/responses/UnauthorizedResponse'
+        403:
+          $ref: '../iceberg-rest-catalog-open-api.yaml#/components/responses/ForbiddenResponse'
+        404:
+          description: Not Found - The requested resource does not exist
+          content:
+            application/json:
+              schema:
+                $ref: '../iceberg-rest-catalog-open-api.yaml#/components/schemas/IcebergErrorResponse'
+        409:
+          description: Conflict — a table is already owned by another subtransaction of this transaction
+          content:
+            application/json:
+              schema:
+                $ref: '../iceberg-rest-catalog-open-api.yaml#/components/schemas/IcebergErrorResponse'
+
+  /polaris/v1/{prefix}/transactions/{txn-id}/subtransactions/{subtxn-id}/commit:
+    parameters:
+      - $ref: '../iceberg-rest-catalog-open-api.yaml#/components/parameters/prefix'
+      - name: txn-id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+      - name: subtxn-id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+
+    post:
+      tags:
+        - Transaction API
+      summary: Stage a whole subtransaction for commit
+      description: >
+        Commits one attempt of the subtransaction (X-Subtxn-Attempt). The server freezes the head of
+        the attempt's branch on every table; the first attempt to commit is the subtransaction's
+        result, and a later attempt gets 409. The data is not yet visible; visibility happens only
+        when the parent transaction commits.
+      operationId: commitSubtransaction
+      parameters:
+        - name: X-Subtxn-Token
+          in: header
+          required: true
+          schema:
+            type: string
+        - name: X-Subtxn-Attempt
+          in: header
+          description: The attempt being committed; the first attempt to commit wins.
+          schema:
+            type: integer
+      responses:
+        204:
+          description: Subtransaction staged successfully
+        400:
+          $ref: '../iceberg-rest-catalog-open-api.yaml#/components/responses/BadRequestErrorResponse'
+        401:
+          $ref: '../iceberg-rest-catalog-open-api.yaml#/components/responses/UnauthorizedResponse'
+        403:
+          $ref: '../iceberg-rest-catalog-open-api.yaml#/components/responses/ForbiddenResponse'
+        404:
+          description: Not Found - The requested resource does not exist
+          content:
+            application/json:
+              schema:
+                $ref: '../iceberg-rest-catalog-open-api.yaml#/components/schemas/IcebergErrorResponse'
+
+  /polaris/v1/{prefix}/transactions/{txn-id}/subtransactions/{subtxn-id}/abort:
+    parameters:
+      - $ref: '../iceberg-rest-catalog-open-api.yaml#/components/parameters/prefix'
+      - name: txn-id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+      - name: subtxn-id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+
+    post:
+      tags:
+        - Transaction API
+      summary: Abort a single subtransaction
+      operationId: abortSubtransaction
+      parameters:
+        - name: X-Subtxn-Token
+          in: header
+          description: Either the subtxn token (worker) or the txn token (orchestrator) is accepted
+          schema:
+            type: string
+        - name: X-Txn-Token
+          in: header
+          schema:
+            type: string
+      responses:
+        204:
+          description: Subtransaction aborted
+        401:
+          $ref: '../iceberg-rest-catalog-open-api.yaml#/components/responses/UnauthorizedResponse'
+        403:
+          $ref: '../iceberg-rest-catalog-open-api.yaml#/components/responses/ForbiddenResponse'
+        404:
+          description: Not Found - The requested resource does not exist
+          content:
+            application/json:
+              schema:
+                $ref: '../iceberg-rest-catalog-open-api.yaml#/components/schemas/IcebergErrorResponse'
+
+  /polaris/v1/{prefix}/transactions/{txn-id}/subtransactions/{subtxn-id}/rollback:
+    parameters:
+      - $ref: '../iceberg-rest-catalog-open-api.yaml#/components/parameters/prefix'
+      - name: txn-id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+      - name: subtxn-id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+
+    post:
+      tags:
+        - Transaction API
+      summary: Roll back a subtransaction (abort its operations; optionally reopen for retry)
+      description: >
+        Drops the attempt's branch (X-Subtxn-Attempt; all attempts if omitted). When `reopen_for_retry` is
+        true (the default) the subtransaction stays open so a new attempt (startSubtransactionAttempt) can
+        re-stage it, possibly by a different worker; when false the subtransaction stays aborted and the parent COMMIT
+        skips it. Other subtransactions' staged work is untouched. Accepts either the subtransaction token
+        (X-Subtxn-Token) or the parent txn token (X-Txn-Token).
+      operationId: rollbackSubtransaction
+      parameters:
+        - name: X-Subtxn-Token
+          in: header
+          schema:
+            type: string
+        - name: X-Txn-Token
+          in: header
+          schema:
+            type: string
+        - name: X-Subtxn-Attempt
+          in: header
+          description: The attempt being rolled back; its branch is dropped.
+          schema:
+            type: integer
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RollbackSubtransactionRequest'
+      responses:
+        204:
+          description: Subtransaction rolled back
+        401:
+          $ref: '../iceberg-rest-catalog-open-api.yaml#/components/responses/UnauthorizedResponse'
+        403:
+          $ref: '../iceberg-rest-catalog-open-api.yaml#/components/responses/ForbiddenResponse'
+        404:
+          description: Not Found - The requested resource does not exist
+          content:
+            application/json:
+              schema:
+                $ref: '../iceberg-rest-catalog-open-api.yaml#/components/schemas/IcebergErrorResponse'
+
+  /polaris/v1/{prefix}/transactions/{txn-id}/subtransactions/{subtxn-id}/attempts:
+    parameters:
+      - $ref: '../iceberg-rest-catalog-open-api.yaml#/components/parameters/prefix'
+      - name: txn-id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+      - name: subtxn-id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+
+    post:
+      tags:
+        - Transaction API
+      summary: Start a new attempt at a subtransaction
+      description: >
+        Every BEGIN SUBTRANSACTION starts a fresh attempt with its own
+        branch. Several attempts may run at once (a retry while a slow worker is still running); the
+        first to commit is the subtransaction's result and the others are rejected. Refused unless the
+        subtransaction is OPEN.
+      operationId: startSubtransactionAttempt
+      parameters:
+        - name: X-Subtxn-Token
+          in: header
+          required: true
+          schema:
+            type: string
+      responses:
+        200:
+          description: Attempt started
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubtransactionAttempt'
+        400:
+          $ref: '../iceberg-rest-catalog-open-api.yaml#/components/responses/BadRequestErrorResponse'
+        401:
+          $ref: '../iceberg-rest-catalog-open-api.yaml#/components/responses/UnauthorizedResponse'
+        403:
+          $ref: '../iceberg-rest-catalog-open-api.yaml#/components/responses/ForbiddenResponse'
+        404:
+          description: Not Found - The requested resource does not exist
+          content:
+            application/json:
+              schema:
+                $ref: '../iceberg-rest-catalog-open-api.yaml#/components/schemas/IcebergErrorResponse'
+
+  /polaris/v1/{prefix}/transactions/{txn-id}/subtransactions/{subtxn-id}/renew:
+    parameters:
+      - $ref: '../iceberg-rest-catalog-open-api.yaml#/components/parameters/prefix'
+      - name: txn-id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+      - name: subtxn-id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+
+    post:
+      tags:
+        - Transaction API
+      summary: Renew a subtransaction lease
+      operationId: renewSubtransaction
+      parameters:
+        - name: X-Subtxn-Token
+          in: header
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RenewLeaseRequest'
+      responses:
+        200:
+          description: Renewed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Subtransaction'
+        404:
+          description: Not Found - The requested resource does not exist
+          content:
+            application/json:
+              schema:
+                $ref: '../iceberg-rest-catalog-open-api.yaml#/components/schemas/IcebergErrorResponse'
+        401:
+          $ref: '../iceberg-rest-catalog-open-api.yaml#/components/responses/UnauthorizedResponse'
+        403:
+          $ref: '../iceberg-rest-catalog-open-api.yaml#/components/responses/ForbiddenResponse'
+
+components:
+  schemas:
+
+    TransactionIsolation:
+      type: string
+      enum:
+        - READ_COMMITTED
+        - REPEATABLE_READ
+      default: REPEATABLE_READ
+
+    TransactionStatus:
+      type: string
+      enum:
+        - IN_PROGRESS
+        - COMMITTED
+        - ABORTED
+
+    SubtransactionStatus:
+      type: string
+      enum:
+        - IN_PROGRESS
+        - COMMITTED
+        - ABORTED
+
+    SubtransactionAttempt:
+      type: object
+      description: A fresh attempt at a subtransaction.
+      required:
+        - subtxn_id
+        - attempt
+        - branch
+      properties:
+        subtxn_id:
+          type: integer
+          format: int64
+        attempt:
+          type: integer
+          description: Attempt number; pass it back as X-Subtxn-Attempt on commit / rollback.
+        branch:
+          type: string
+          description: >
+            Opaque Iceberg branch name this attempt writes to, on every table of the
+            subtransaction. The worker creates it at each operation's base_snapshot_id.
+
+    CreateTransactionSnapshotRequest:
+      type: object
+      properties:
+        lease_seconds:
+          type: integer
+          default: 300
+          description: How long the snapshot remains valid (default 5 minutes)
+
+    TransactionSnapshot:
+      type: object
+      required:
+        - txn_snapshot
+      properties:
+        txn_snapshot:
+          type: string
+          description: >
+            Opaque, server-minted read-point handle. The client stores it and echoes it
+            verbatim on loadTable?txn_snapshot=<handle> for consistent reads. Standalone read
+            snapshots carry no server row and are not addressable by id — they are reclaimed by
+            time-based GC once their lease elapses, so there is no GET/DELETE/renew for a handle.
+        read_point:
+          type: integer
+          format: int64
+          description: >
+            Commit-order high-water-mark at snapshot time (informational). A committed table
+            snapshot is visible under this handle iff its commit_scn <= read_point.
+        expires_at:
+          type: string
+          format: date-time
+
+    BeginTransactionRequest:
+      type: object
+      properties:
+        isolation:
+          $ref: '#/components/schemas/TransactionIsolation'
+        lease_seconds:
+          type: integer
+          default: 3600
+          description: Transaction lease duration in seconds (default 1 hour)
+
+    Transaction:
+      type: object
+      required:
+        - txn_id
+        - status
+        - expires_at
+      properties:
+        txn_id:
+          type: integer
+          format: int64
+        txn_token:
+          type: string
+          description: >
+            Opaque token held by the orchestrator. Required for commit/abort/renew.
+            Only returned on beginTransaction — subsequent getTransaction calls omit it.
+        status:
+          $ref: '#/components/schemas/TransactionStatus'
+        isolation:
+          $ref: '#/components/schemas/TransactionIsolation'
+        txn_snapshot_id:
+          type: integer
+          format: int64
+          description: >
+            Pinned read snapshot row ID (set for REPEATABLE_READ transactions). Row-backed:
+            the write path owns this row for revocation/abort.
+        txn_snapshot:
+          type: string
+          description: >
+            Opaque read-point handle derived from the pinned snapshot (set for REPEATABLE_READ).
+            Echo it on loadTable?txn_snapshot=<handle> for consistent reads — the uniform string
+            read wire shared with standalone read snapshots.
+        expires_at:
+          type: string
+          format: date-time
+        started_at:
+          type: string
+          format: date-time
+        ended_at:
+          type: string
+          format: date-time
+
+    SubtransactionTable:
+      type: object
+      description: One table's contribution to a subtransaction.
+      required:
+        - table_identifier
+      properties:
+        table_identifier:
+          type: string
+          description: "Fully-qualified table name, e.g. 'ns.orders'"
+
+    CreateSubtransactionRequest:
+      type: object
+      description: >
+        Creates a subtransaction grouping one or more per-table operations that succeed-or-fail
+        together. Provide either the multi-table `tables` list (preferred) or the single-table
+        `table_identifier` shorthand. A subtransaction is the retry boundary: rolling it back discards
+        the attempt's branches and reopens the subtransaction for another attempt, possibly by a
+        different worker.
+      properties:
+        tables:
+          type: array
+          description: Tables grouped into this subtransaction. Preferred over the single-table shorthand.
+          items:
+            $ref: '#/components/schemas/SubtransactionTable'
+        table_identifier:
+          type: string
+          description: "Single-table shorthand. Fully-qualified table name, e.g. 'ns.orders'."
+        name:
+          type: string
+          description: >
+            Optional stable name for the subtransaction (worker task key). Reusing a
+            non-aborted name within the same transaction is rejected; a name freed by rollback
+            can be reused.
+        lease_seconds:
+          type: integer
+          default: 3600
+
+    SubtransactionOperation:
+      type: object
+      description: One table's per-op state within a subtransaction.
+      required:
+        - op_id
+        - table_uuid
+        - status
+      properties:
+        op_id:
+          type: integer
+          format: int64
+        table_uuid:
+          type: string
+        base_snapshot_id:
+          type: integer
+          format: int64
+        status:
+          $ref: '#/components/schemas/SubtransactionStatus'
+        branch_name:
+          type: string
+          description: The winning attempt's branch, once the subtransaction is committed.
+
+    Subtransaction:
+      type: object
+      description: >
+        A subtransaction grouping one or more per-table operations. The `operations` list carries each
+        table and its base snapshot. The top-level single-table fields mirror the first
+        operation for the single-table shorthand path.
+      required:
+        - subtxn_id
+        - parent_txn_id
+        - status
+        - expires_at
+      properties:
+        subtxn_id:
+          type: integer
+          format: int64
+          description: The subtransaction id.
+        subtxn_token:
+          type: string
+          description: >
+            Opaque token for this subtransaction. Given to the worker app; drives stage/rollback of the
+            whole subtransaction. Only returned on createSubtransaction.
+        parent_txn_id:
+          type: integer
+          format: int64
+        txn_snapshot_id:
+          type: integer
+          format: int64
+          description: >
+            The parent transaction's pinned snapshot row id (REPEATABLE READ), or null for a
+            READ COMMITTED parent. Row-backed (owned by the write path).
+        txn_snapshot:
+          type: string
+          description: >
+            The parent transaction's pinned read-point handle (REPEATABLE READ), or null for a
+            READ COMMITTED parent. A resuming worker echoes this on loadTable?txn_snapshot=<handle>
+            to pin all of its reads — including tables it does not own — to the parent's read point,
+            so every read in the subtransaction shares the parent's read point.
+        name:
+          type: string
+          description: Optional stable subtransaction name (worker task key).
+        attempt:
+          type: integer
+          description: >
+            The latest attempt number; incremented by each startSubtransactionAttempt. A new subtransaction
+            has 1 and no attempt yet, so its first attempt is 2.
+        operations:
+          type: array
+          description: Per-table operations grouped into this subtransaction.
+          items:
+            $ref: '#/components/schemas/SubtransactionOperation'
+        status:
+          $ref: '#/components/schemas/SubtransactionStatus'
+        expires_at:
+          type: string
+          format: date-time
+
+    CommitPolarisTransactionRequest:
+      type: object
+      description: >
+        Optional, currently empty body for commitTransaction. The server publishes every committed
+        subtransaction's winning attempt; nothing is sent by the client.
+
+    RollbackSubtransactionRequest:
+      type: object
+      properties:
+        reopen_for_retry:
+          type: boolean
+          default: true
+          description: >
+            When true (default) the subtransaction is reopened (attempt++) after its operations are aborted,
+            so it can be re-staged. When false the subtransaction stays aborted and is skipped at commit.
+
+    RenewLeaseRequest:
+      type: object
+      properties:
+        lease_seconds:
+          type: integer
+          default: 3600

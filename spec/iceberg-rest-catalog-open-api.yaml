@@ -1137,6 +1137,17 @@ paths:
             type: string
             enum: [ all, refs ]
         - $ref: '#/components/parameters/referenced-by'
+        - in: query
+          name: txn_snapshot
+          description: >
+            Optional opaque Polaris multi-table read-point handle. When set, the server decodes it
+            (fail-closed) and resolves the table metadata location visible at that read point
+            (consistent read) instead of the catalog's current pointer. The value is the `txn_snapshot`
+            string returned by createTransactionSnapshot or on a REPEATABLE_READ begin/subtransaction
+            response; the client echoes it verbatim and never parses it.
+          required: false
+          schema:
+            type: string
       responses:
         200:
           $ref: '#/components/responses/LoadTableResponse'

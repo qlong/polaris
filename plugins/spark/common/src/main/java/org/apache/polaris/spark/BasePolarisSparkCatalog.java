@@ -75,6 +75,7 @@ public abstract class BasePolarisSparkCatalog
   @VisibleForTesting protected String catalogName = null;
   @VisibleForTesting protected org.apache.iceberg.spark.SparkCatalog icebergsSparkCatalog = null;
   @VisibleForTesting protected PolarisSparkCatalog polarisSparkCatalog = null;
+  @VisibleForTesting protected PolarisRESTCatalog restCatalog = null;
   @VisibleForTesting protected DeltaHelper deltaHelper = null;
   @VisibleForTesting protected HudiHelper hudiHelper = null;
   @VisibleForTesting protected PaimonHelper paimonHelper = null;
@@ -129,9 +130,9 @@ public abstract class BasePolarisSparkCatalog
 
     // initialize the polaris spark catalog
     PolarisCatalogUtils catalogUtils = createCatalogUtils();
-    PolarisRESTCatalog restCatalog = new PolarisRESTCatalog();
-    restCatalog.initialize(name, options);
-    this.polarisSparkCatalog = new PolarisSparkCatalog(restCatalog, catalogUtils);
+    this.restCatalog = new PolarisRESTCatalog();
+    this.restCatalog.initialize(name, options);
+    this.polarisSparkCatalog = new PolarisSparkCatalog(this.restCatalog, catalogUtils);
     this.polarisSparkCatalog.initialize(name, resolvedOptions);
   }
 

@@ -88,4 +88,61 @@ public class PolarisResourcePaths {
         "generic-tables",
         RESTUtil.encodePathSegment(ident.name()));
   }
+
+  public String table(TableIdentifier ident) {
+    return SLASH.join(
+        "v1",
+        prefix,
+        "namespaces",
+        RESTUtil.encodeNamespaceAsPathSegment(ident.namespace(), namespaceSeparatorEncoded),
+        "tables",
+        RESTUtil.encodePathSegment(ident.name()));
+  }
+
+  public String transactions() {
+    return SLASH.join("polaris", "v1", prefix, "transactions");
+  }
+
+  public String transactionCommit(long txnId) {
+    return SLASH.join("polaris", "v1", prefix, "transactions", txnId, "commit");
+  }
+
+  public String transactionAbort(long txnId) {
+    return SLASH.join("polaris", "v1", prefix, "transactions", txnId, "abort");
+  }
+
+  public String subtransactions(long txnId) {
+    return SLASH.join("polaris", "v1", prefix, "transactions", txnId, "subtransactions");
+  }
+
+  public String subtransactionCommit(long txnId, long subtxnId) {
+    return SLASH.join(
+        "polaris", "v1", prefix, "transactions", txnId, "subtransactions", subtxnId, "commit");
+  }
+
+  public String subtransactionAbort(long txnId, long subtxnId) {
+    return SLASH.join(
+        "polaris", "v1", prefix, "transactions", txnId, "subtransactions", subtxnId, "abort");
+  }
+
+  /** POST — start a new attempt at a subtransaction. */
+  public String subtransactionAttempts(long txnId, long subtxnId) {
+    return SLASH.join(
+        "polaris", "v1", prefix, "transactions", txnId, "subtransactions", subtxnId, "attempts");
+  }
+
+  public String subtransactionRollback(long txnId, long subtxnId) {
+    return SLASH.join(
+        "polaris", "v1", prefix, "transactions", txnId, "subtransactions", subtxnId, "rollback");
+  }
+
+  /** GET /transactions/subtransactions/{subtxn-id} — worker lookup by subtxn_id + token. */
+  public String subtransactionGet(long subtxnId) {
+    return SLASH.join("polaris", "v1", prefix, "transactions", "subtransactions", subtxnId);
+  }
+
+  /** POST /transaction-snapshots — mint a stateless read-only snapshot handle. */
+  public String transactionSnapshots() {
+    return SLASH.join("polaris", "v1", prefix, "transaction-snapshots");
+  }
 }

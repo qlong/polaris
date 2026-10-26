@@ -122,6 +122,16 @@ public class JdbcBasePersistenceImpl implements BasePersistence, IntegrationPers
     this.realmId = realmId;
   }
 
+  /**
+   * Whether this database has the multi-table transaction tables ({@code transactions}, {@code
+   * committed_table_snapshots}, {@code commit_scn_counter}, ...). They are in the PostgreSQL and H2
+   * schemas from schema version 7; the CockroachDB schema doesn't have them. This is the gate for
+   * every transaction-aware code path.
+   */
+  public boolean supportsTransactions() {
+    return datasourceOperations.getDatabaseType() != DatabaseType.COCKROACHDB;
+  }
+
   @Override
   public long generateNewId(@NonNull PolarisCallContext callCtx) {
     return IdGenerator.getIdGenerator().nextId();
@@ -144,6 +154,91 @@ public class JdbcBasePersistenceImpl implements BasePersistence, IntegrationPers
           });
     } catch (SQLException e) {
       throw wrapEntityWriteFailure(e);
+    }
+  }
+
+  /**
+   * Writes a single entity AND inserts a {@code committed_table_snapshots} row in the same JDBC
+   * transaction. This is what makes the commit_scn atomic with the pointer change: a crash between
+   * the entity write and the snapshot record insert must not leave a partially-visible state.
+   *
+   * <p>Must only be called when the transaction tables exist and {@code jdbcTxn} is non-null.
+   */
+  public void writeEntityWithSnapshotRecord(
+      @NonNull PolarisCallContext callCtx,
+      @NonNull PolarisBaseEntity entity,
+      @Nullable PolarisBaseEntity originalEntity,
+      JdbcTransactionPersistence.@NonNull CommittedTableSnapshotRow snapshotRow,
+      @NonNull JdbcTransactionPersistence jdbcTxn) {
+    try {
+      datasourceOperations.runWithinTransaction(connection -> {
+        persistEntity(callCtx, entity, originalEntity, connection, datasourceOperations::execute);
+        // Allocate the commit_scn INSIDE this transaction so the scn advance and the CTS row
+        // become durable together with the entity pointer swap (commit-order == scn-order).
+        // The scn carried on the incoming template row (if any) is ignored.
+        long commitScn = jdbcTxn.allocateCommitScn(connection);
+        jdbcTxn.insertCommittedTableSnapshot(
+            connection,
+            new JdbcTransactionPersistence.CommittedTableSnapshotRow(
+                snapshotRow.tableUuid(),
+                commitScn,
+                snapshotRow.icebergSnapshotId(),
+                snapshotRow.metadataLocation()));
+        return true;
+      });
+    } catch (RetryOnConcurrencyException e) {
+      throw e;
+    } catch (SQLException e) {
+      throw new RuntimeException(
+          "Error persisting entity with snapshot record: " + e.getMessage(), e);
+    }
+  }
+
+  /**
+   * Batch analog of {@link #writeEntityWithSnapshotRecord}: writes every entity AND inserts a
+   * {@code committed_table_snapshots} row for each, sharing a <b>single</b> {@code commit_scn}
+   * allocated inside the one JDBC transaction. This gives all tables of a multi-table transaction
+   * one atomic commit point: an MVCC snapshot taken before this call sees none of the new states,
+   * one taken after sees all of them, and the scn advances atomically with the pointer swaps.
+   *
+   * <p>{@code entities}/{@code originalEntities} are index-aligned (the caller has already prepared
+   * each updated entity, e.g. bumped its version). {@code snapshotRowTemplates} carry table_uuid /
+   * iceberg_snapshot_id / metadata_location; their scn field is ignored (the shared scn is stamped
+   * here).
+   */
+  public void writeEntitiesWithSnapshotRecords(
+      @NonNull PolarisCallContext callCtx,
+      @NonNull List<PolarisBaseEntity> entities,
+      @Nullable List<PolarisBaseEntity> originalEntities,
+      @NonNull List<JdbcTransactionPersistence.CommittedTableSnapshotRow> snapshotRowTemplates,
+      @NonNull JdbcTransactionPersistence jdbcTxn) {
+    try {
+      datasourceOperations.runWithinTransaction(connection -> {
+        for (int i = 0; i < entities.size(); i++) {
+          PolarisBaseEntity entity = entities.get(i);
+          PolarisBaseEntity originalEntity =
+              originalEntities != null ? originalEntities.get(i) : null;
+          persistEntity(callCtx, entity, originalEntity, connection, datasourceOperations::execute);
+        }
+        if (!snapshotRowTemplates.isEmpty()) {
+          long commitScn = jdbcTxn.allocateCommitScn(connection);
+          for (JdbcTransactionPersistence.CommittedTableSnapshotRow tmpl : snapshotRowTemplates) {
+            jdbcTxn.insertCommittedTableSnapshot(
+                connection,
+                new JdbcTransactionPersistence.CommittedTableSnapshotRow(
+                    tmpl.tableUuid(),
+                    commitScn,
+                    tmpl.icebergSnapshotId(),
+                    tmpl.metadataLocation()));
+          }
+        }
+        return true;
+      });
+    } catch (RetryOnConcurrencyException e) {
+      throw e;
+    } catch (SQLException e) {
+      throw new RuntimeException(
+          "Error persisting entities with snapshot records: " + e.getMessage(), e);
     }
   }
 

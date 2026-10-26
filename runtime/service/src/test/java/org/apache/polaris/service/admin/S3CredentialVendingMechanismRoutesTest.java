@@ -155,6 +155,7 @@ class S3CredentialVendingMechanismRoutesTest {
                     null,
                     "ALL",
                     null,
+                    null,
                     svc.realmContext(),
                     svc.securityContext()))
         .isInstanceOf(exceptionType)
@@ -176,6 +177,7 @@ class S3CredentialVendingMechanismRoutesTest {
                 accessDelegationModes,
                 null,
                 "ALL",
+                null,
                 null,
                 svc.realmContext(),
                 svc.securityContext())) {

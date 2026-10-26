@@ -18,10 +18,13 @@
  */
 package org.apache.polaris.service.context.catalog;
 
+import io.quarkus.arc.InactiveBeanException;
 import jakarta.enterprise.context.RequestScoped;
+import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 import java.util.HashMap;
 import java.util.Map;
+import javax.sql.DataSource;
 import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.polaris.core.PolarisDiagnostics;
@@ -32,6 +35,8 @@ import org.apache.polaris.core.entity.CatalogEntity;
 import org.apache.polaris.core.persistence.PolarisMetaStoreManager;
 import org.apache.polaris.core.persistence.resolver.PolarisResolutionManifest;
 import org.apache.polaris.core.persistence.resolver.ResolverFactory;
+import org.apache.polaris.persistence.relational.jdbc.DatasourceOperations;
+import org.apache.polaris.persistence.relational.jdbc.JdbcTransactionPersistence;
 import org.apache.polaris.service.catalog.iceberg.LocalIcebergCatalog;
 import org.apache.polaris.service.catalog.io.FileIOFactory;
 import org.apache.polaris.service.catalog.io.StorageAccessConfigProvider;
@@ -39,6 +44,7 @@ import org.apache.polaris.service.events.PolarisEventDispatcher;
 import org.apache.polaris.service.events.PolarisEventMetadataFactory;
 import org.apache.polaris.service.idempotency.IdempotencyRequestContext;
 import org.apache.polaris.service.task.TaskExecutor;
+import org.apache.polaris.service.transaction.TransactionSchemaSupport;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -57,6 +63,8 @@ public class PolarisLocalCatalogFactory implements LocalCatalogFactory {
   private final CallContext callContext;
   private final PolarisPrincipal principal;
   private final IdempotencyRequestContext idempotencyRequestContext;
+  private final Instance<DataSource> jdbcDataSources;
+  private final Instance<DatasourceOperations> datasourceOperations;
 
   @Inject
   public PolarisLocalCatalogFactory(
@@ -70,7 +78,9 @@ public class PolarisLocalCatalogFactory implements LocalCatalogFactory {
       PolarisMetaStoreManager metaStoreManager,
       CallContext callContext,
       PolarisPrincipal principal,
-      IdempotencyRequestContext idempotencyRequestContext) {
+      IdempotencyRequestContext idempotencyRequestContext,
+      Instance<DataSource> jdbcDataSources,
+      Instance<DatasourceOperations> datasourceOperations) {
     this.diagnostics = diagnostics;
     this.resolverFactory = resolverFactory;
     this.taskExecutor = taskExecutor;
@@ -82,6 +92,8 @@ public class PolarisLocalCatalogFactory implements LocalCatalogFactory {
     this.callContext = callContext;
     this.principal = principal;
     this.idempotencyRequestContext = idempotencyRequestContext;
+    this.jdbcDataSources = jdbcDataSources;
+    this.datasourceOperations = datasourceOperations;
   }
 
   @Override
@@ -126,6 +138,34 @@ public class PolarisLocalCatalogFactory implements LocalCatalogFactory {
     // TODO: The initialize properties might need to take more from CallContext and the
     // CatalogEntity.
     catalogInstance.initialize(catalogName, catalogProperties);
+
+    // Only wire transaction persistence when the database actually has the transaction
+    // tables. Presence of a JDBC datasource is not sufficient: a dialect without the transaction
+    // tables
+    // (or a deployment bootstrapped at an older version) is JDBC-backed but has no
+    // committed_table_snapshots / commit_scn_counter, and writing to them would fail every commit.
+    // Leaving jdbcTransactionPersistence null makes LocalIcebergCatalog take its non-transactional
+    // path, which is the pre-existing upstream behaviour.
+    if (jdbcDataSources.isResolvable()
+        && datasourceOperations.isResolvable()
+        && TransactionSchemaSupport.isSupported(callContext)) {
+      try {
+        JdbcTransactionPersistence jdbcTx =
+            new JdbcTransactionPersistence(
+                jdbcDataSources.get(),
+                datasourceOperations.get().getDatabaseType(),
+                realm,
+                catalog.getId());
+        catalogInstance.setJdbcTransactionPersistence(jdbcTx);
+      } catch (InactiveBeanException e) {
+        LOGGER
+            .atDebug()
+            .addKeyValue("catalogKey", catalogKey)
+            .log(
+                "Skipping JDBC transaction persistence wiring (datasource inactive): {}",
+                e.getMessage());
+      }
+    }
 
     return catalogInstance;
   }

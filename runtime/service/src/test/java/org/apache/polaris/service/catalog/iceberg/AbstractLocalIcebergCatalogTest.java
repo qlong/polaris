@@ -692,6 +692,60 @@ public abstract class AbstractLocalIcebergCatalogTest extends CatalogTests<Local
     }
   }
 
+  /**
+   * Two writers commit to DIFFERENT branches of the same table at the same time. Neither change
+   * conflicts with the other, but the slower writer's snapshot carries a sequence number the faster
+   * one already took. The slower writer must be told to retry (a retryable commit conflict), not
+   * get a non-retryable validation error; retrying from refreshed metadata must succeed, and each
+   * branch must end up with only its own data.
+   */
+  @Test
+  public void testConcurrentCommitToAnotherBranchIsRetryable() {
+    LocalIcebergCatalog catalog = this.catalog();
+    if (this.requiresNamespaceCreate()) {
+      catalog.createNamespace(NS);
+    }
+    Table table = catalog.buildTable(TABLE, SCHEMA).withPartitionSpec(SPEC).create();
+    table.newFastAppend().appendFile(FILE_A).commit();
+    table.manageSnapshots().createBranch("staging").commit();
+
+    // Branch writer prepares its commit from the metadata it has now, without sending it yet.
+    Table branchWriterView = catalog.loadTable(TABLE);
+    Snapshot staged =
+        branchWriterView.newFastAppend().appendFile(FILE_B).toBranch("staging").apply();
+    TableMetadata base = ((BaseTable) branchWriterView).operations().current();
+    List<MetadataUpdate> updates =
+        TableMetadata.buildFrom(base).setBranchSnapshot(staged, "staging").build().changes();
+    UpdateTableRequest request =
+        UpdateTableRequest.create(TABLE, UpdateRequirements.forUpdateTable(base, updates), updates);
+
+    // Meanwhile another writer commits to main.
+    catalog.loadTable(TABLE).newFastAppend().appendFile(FILE_C).commit();
+
+    CatalogHandlerUtils catalogHandlerUtils = new CatalogHandlerUtils(5, true);
+    Assertions.assertThatThrownBy(() ->
+            catalogHandlerUtils.commit(
+                ((BaseTable) catalog.loadTable(TABLE)).operations(), request))
+        .isInstanceOf(CommitFailedException.class);
+
+    // The client's normal retry (refresh, re-apply) goes through.
+    catalog.loadTable(TABLE).newFastAppend().appendFile(FILE_B).toBranch("staging").commit();
+
+    Table result = catalog.loadTable(TABLE);
+    assertThat(filesOn(result, "main"))
+        .containsExactlyInAnyOrder(FILE_A.location(), FILE_C.location());
+    assertThat(filesOn(result, "staging"))
+        .containsExactlyInAnyOrder(FILE_A.location(), FILE_B.location());
+  }
+
+  private static List<String> filesOn(Table table, String branch) {
+    try (CloseableIterable<FileScanTask> tasks = table.newScan().useRef(branch).planFiles()) {
+      return Streams.stream(tasks).map(task -> task.file().location()).collect(Collectors.toList());
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
+    }
+  }
+
   @Test
   public void commitSurfacesRetryableValidationFailureAsRetryableCommitConflict() {
     Schema schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()));

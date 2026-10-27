@@ -2791,7 +2791,7 @@ paths:
         - Transaction API
       summary: Commit a transaction (finalize all subtransactions atomically)
       description: |
-        Publishes every committed subtransaction's winning attempt branch to main in one atomic multi-table commit (per table: main must still be at the base snapshot and the branch at its frozen head, else 409), then marks the transaction COMMITTED and drops its branches. Refused (400) while any subtransaction is still IN_PROGRESS; aborted subtransactions are skipped. With nothing to publish the transaction just commits. (Single-session writes never reach this endpoint: the client publishes its own branch with the Iceberg REST commitTransaction.)
+        Publishes every committed subtransaction's winning attempt branch to main in one atomic multi-table commit, then marks the transaction COMMITTED and drops its branches. Per table, main is fast-forwarded if it is still at the base snapshot; if main moved and the attempt only appended, the appends are re-applied on the current main; any other change on a moved table fails with 409 and aborts the transaction. Each branch must still be at the head recorded by its subtransaction commit. Refused (400) while any subtransaction is still IN_PROGRESS; aborted subtransactions are skipped. With nothing to publish the transaction just commits. (Single-session writes never reach this endpoint: the client publishes its own branch with the Iceberg REST commitTransaction.)
       operationId: commitPolarisTransaction
       parameters:
         - name: X-Txn-Token
@@ -3042,6 +3042,12 @@ paths:
           $ref: '#/components/responses/ForbiddenResponse'
         '404':
           description: Not Found - The requested resource does not exist
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        '409':
+          description: Conflict - another attempt of this subtransaction already committed
           content:
             application/json:
               schema:
@@ -6489,12 +6495,7 @@ components:
         txn_snapshot:
           type: string
           description: |
-            Opaque, server-minted read-point handle. The client stores it and echoes it verbatim on loadTable?txn_snapshot=<handle> for consistent reads. Standalone read snapshots carry no server row and are not addressable by id — they are reclaimed by time-based GC once their lease elapses, so there is no GET/DELETE/renew for a handle.
-        read_point:
-          type: integer
-          format: int64
-          description: |
-            Commit-order high-water-mark at snapshot time (informational). A committed table snapshot is visible under this handle iff its commit_scn <= read_point.
+            Opaque, server-minted read-point handle. The client stores it and echoes it verbatim on loadTable?txn_snapshot=<handle> for consistent reads, and does not interpret it: the position it encodes is not part of the API. Standalone read snapshots carry no server row and are not addressable by id — they are reclaimed by time-based GC once their lease elapses, so there is no GET/DELETE/renew for a handle.
         expires_at:
           type: string
           format: date-time

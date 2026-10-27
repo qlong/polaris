@@ -549,30 +549,44 @@ class TestSubtransactionErrorPaths:
         except Exception:
             pass
 
-    def test_double_commit_subtransaction_returns_error(
+    def test_repeated_commit_succeeds_but_another_attempt_conflicts(
         self, polaris_client, test_ns
     ):
+        """The attempt that won may resend its COMMIT SUBTRANSACTION (204), so a worker whose
+        response was lost can retry; any other attempt's commit is still refused (409)."""
         ns = test_ns["ns"]
         client = polaris_client
         txn = self._begin(client)
         try:
             sub = self._create_subtxn(client, txn, ns, "orders")
-            attempt = self._start_attempt_with_branch(client, txn, ns, sub)
+            loser = self._start_attempt_with_branch(client, txn, ns, sub)
+            winner = self._start_attempt_with_branch(client, txn, ns, sub)
             path = f"/transactions/{txn['txn_id']}/subtransactions/{sub['subtxn_id']}/commit"
-            headers = {
-                "X-Subtxn-Token": sub["subtxn_token"],
-                "X-Subtxn-Attempt": str(attempt["attempt"]),
-            }
 
-            first = client.post(path, extra_headers=headers)
+            def commit(attempt):
+                return client.post(
+                    path,
+                    extra_headers={
+                        "X-Subtxn-Token": sub["subtxn_token"],
+                        "X-Subtxn-Attempt": str(attempt["attempt"]),
+                    },
+                )
+
+            first = commit(winner)
             assert first.status_code == 204, (
                 f"First commit should succeed: {first.status_code} {first.text}"
             )
 
-            second = client.post(path, extra_headers=headers)
-            assert 400 <= second.status_code < 500, (
-                f"Second commit of the same subtransaction must be a 4xx, "
-                f"got {second.status_code}: {second.text}"
+            repeated = commit(winner)
+            assert repeated.status_code == 204, (
+                f"A repeated commit by the winning attempt must succeed again, "
+                f"got {repeated.status_code}: {repeated.text}"
+            )
+
+            other = commit(loser)
+            assert other.status_code == 409, (
+                f"Another attempt's commit after the winner must be 409, "
+                f"got {other.status_code}: {other.text}"
             )
         finally:
             self._abort(client, txn)

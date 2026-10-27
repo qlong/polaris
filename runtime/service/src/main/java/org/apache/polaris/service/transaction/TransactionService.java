@@ -243,6 +243,15 @@ public class TransactionService {
     LOGGER.info("Transaction aborted: txn_id={}", txnId);
   }
 
+  /**
+   * Whether the transaction has already committed, so a repeated COMMIT (for example after a lost
+   * response) can return success instead of failing.
+   */
+  public boolean isCommitted(long txnId, String txnToken) throws SQLException {
+    return validateTxnToken(txnId, txnToken).status()
+        == JdbcTransactionPersistence.TXN_STATUS_COMMITTED;
+  }
+
   public TransactionRow renewTransaction(long txnId, String txnToken, int leaseSeconds)
       throws SQLException {
     validateTxnToken(txnId, txnToken);
@@ -301,7 +310,12 @@ public class TransactionService {
     // winner. Reject up front — before abortSubtxn mutates anything. The loser's client still
     // resets
     // its own session (clearConf runs in its finally), so it becomes usable again without damaging
-    // the subtransaction. An ABORTED subtransaction is already terminal.
+    // the subtransaction. An ABORTED subtransaction is already terminal: repeating the abort
+    // succeeds, reopening it does not.
+    if (subtxn.status() == JdbcTransactionPersistence.SUBTXN_STATUS_ABORTED && !reopenForRetry) {
+      LOGGER.debug("Subtransaction already aborted: subtxn_id={}", subtxnId);
+      return;
+    }
     if (subtxn.status() != JdbcTransactionPersistence.SUBTXN_STATUS_OPEN) {
       throw new BadRequestException(
           "Subtransaction "
@@ -327,7 +341,7 @@ public class TransactionService {
         persistence
             .findSubtxn(subtxnId)
             .orElseThrow(() -> new NotFoundException("Subtransaction not found: " + subtxnId));
-    if (!subtxn.subtxnToken().equals(subtxnToken)) {
+    if (!tokenMatches(subtxn.subtxnToken(), subtxnToken)) {
       throw new ForbiddenException("Invalid subtxn_token for subtransaction " + subtxnId);
     }
     return subtxn;
@@ -567,12 +581,31 @@ public class TransactionService {
           "Subtransaction " + subtxnId + " has no attempt " + attempt + " (start one first)");
     }
     boolean won = persistence.stageBranchSubtxn(subtxnId, heads);
+    if (!won && committedByAttempt(txnId, subtxnId, subtxnToken, attempt)) {
+      // This attempt already won: the request is a repeat (for example after a lost response).
+      LOGGER.debug(
+          "Subtransaction attempt already committed: subtxn_id={} attempt={}", subtxnId, attempt);
+      return true;
+    }
     LOGGER.info(
         "Subtransaction attempt {}: subtxn_id={} attempt={}",
         won ? "committed" : "lost (another attempt won)",
         subtxnId,
         attempt);
     return won;
+  }
+
+  /**
+   * Whether {@code attempt} is the attempt whose branch the subtransaction recorded as its result.
+   */
+  private boolean committedByAttempt(long txnId, long subtxnId, String subtxnToken, int attempt)
+      throws SQLException {
+    String branch = attemptBranchName(subtxnToken, attempt);
+    return persistence.findBranchOps(txnId).stream()
+        .filter(op -> op.subtxnId() == subtxnId)
+        .anyMatch(op ->
+            op.subtxnStatus() == JdbcTransactionPersistence.SUBTXN_STATUS_STAGED
+                && branch.equals(op.branchName()));
   }
 
   /**
@@ -734,7 +767,7 @@ public class TransactionService {
 
   private TransactionRow validateTxnToken(long txnId, String txnToken) throws SQLException {
     TransactionRow txn = getTransaction(txnId);
-    if (!txn.txnToken().equals(txnToken)) {
+    if (!tokenMatches(txn.txnToken(), txnToken)) {
       throw new ForbiddenException("Invalid txn_token for transaction " + txnId);
     }
     return txn;
@@ -748,6 +781,13 @@ public class TransactionService {
     if (txn.expiresAt().isBefore(Instant.now())) {
       throw new BadRequestException("Transaction " + txn.txnId() + " has expired");
     }
+  }
+
+  /** Compares a stored token with a presented one in constant time, so timing reveals nothing. */
+  private static boolean tokenMatches(String expected, String presented) {
+    return presented != null
+        && MessageDigest.isEqual(
+            expected.getBytes(StandardCharsets.UTF_8), presented.getBytes(StandardCharsets.UTF_8));
   }
 
   private static String generateToken() {

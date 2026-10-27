@@ -148,10 +148,10 @@ public class TransactionCatalogAdapter
     try {
       TransactionService txnService = openTxnService(securityContext, prefix);
       TransactionService.MintedSnapshot minted = txnService.createTransactionSnapshot(lease);
-      // Standalone read snapshot: handle-only, no server row. read_point is informational; there is
-      // no expires_at because retention is governed globally by the reaper's read_floor TTL.
-      return Response.ok(new TransactionSnapshot(minted.handle(), minted.readPoint(), null))
-          .build();
+      // Standalone read snapshot: handle-only, no server row. The handle is opaque, so its position
+      // is not returned; there is no expires_at because retention is governed globally by the
+      // reaper's read_floor TTL.
+      return Response.ok(new TransactionSnapshot(minted.handle(), null)).build();
     } catch (SQLException e) {
       return serverError("createTransactionSnapshot failed", e);
     }
@@ -270,6 +270,10 @@ public class TransactionCatalogAdapter
     // Hoisted so the SerializationFailure (409) catch can abort the transaction.
     TransactionService txnService = openTxnService(securityContext, prefix);
     try {
+      if (txnService.isCommitted(txnId, xTxnToken)) {
+        // A repeated COMMIT (for example after a lost response): already done.
+        return Response.noContent().build();
+      }
       IcebergCatalogHandler handler = handlerFactory.createHandler(catalogName, principal);
       try {
         handler.listNamespaces(org.apache.iceberg.catalog.Namespace.of(), null, null);
@@ -874,7 +878,7 @@ public class TransactionCatalogAdapter
   private static TransactionSnapshot toSnapshot(
       TransactionService txnService, TxnSnapshotRow snap) {
     return new TransactionSnapshot(
-        txnService.encodeHandleForSnapshot(snap), snap.readPoint(), Date.from(snap.expiresAt()));
+        txnService.encodeHandleForSnapshot(snap), Date.from(snap.expiresAt()));
   }
 
   private static Transaction toTransaction(

@@ -41,9 +41,9 @@ class TestTransactionSnapshotCreate:
         assert handle, "txn_snapshot must be a non-empty string"
         assert isinstance(handle, str)
 
-    def test_read_point_is_non_negative(self, snapshot):
-        """read_point (informational) is a non-negative commit-order cutoff."""
-        assert snapshot["read_point"] >= 0
+    def test_handle_is_opaque(self, snapshot):
+        """The response carries only the handle: the position it encodes is not part of the API."""
+        assert "read_point" not in snapshot
 
     def test_successive_creates_return_valid_handles(self, client):
         """Two successive snapshot creates both return well-formed opaque handles.

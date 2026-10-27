@@ -330,6 +330,36 @@ class TestSubtransactionLifecycle:
         resp = _commit_attempt(client, txn, subtxn, slow)
         assert resp.status_code == 409, f"{resp.status_code}: {resp.text}"
 
+    def test_repeated_commit_by_the_winning_attempt_succeeds(
+        self, client, txn, namespace, table_orders
+    ):
+        """A repeated COMMIT SUBTRANSACTION from the attempt that won returns 204, not 409, so a
+        worker whose response was lost can resend it."""
+        subtxn = _create_subtxn(client, txn, namespace, table_orders)
+        attempt = _start_attempt(client, txn, subtxn)
+        _create_branch(client, namespace, subtxn, attempt)
+        assert _commit_attempt(client, txn, subtxn, attempt).status_code == 204
+        resp = _commit_attempt(client, txn, subtxn, attempt)
+        assert resp.status_code == 204, f"{resp.status_code}: {resp.text}"
+
+    def test_repeated_abort_subtransaction_succeeds(self, client, txn, namespace, table_orders):
+        """Aborting an already aborted subtransaction returns 204."""
+        subtxn = _create_subtxn(client, txn, namespace, table_orders)
+        url = f"/transactions/{txn['txn_id']}/subtransactions/{subtxn['subtxn_id']}/abort"
+        headers = {"X-Subtxn-Token": subtxn["subtxn_token"]}
+        assert client.post(url, extra_headers=headers).status_code == 204
+        resp = client.post(url, extra_headers=headers)
+        assert resp.status_code == 204, f"{resp.status_code}: {resp.text}"
+
+    def test_repeated_parent_commit_succeeds(self, client):
+        """A repeated COMMIT of a committed transaction returns 204."""
+        txn = _begin(client)
+        url = f"/transactions/{txn['txn_id']}/commit"
+        headers = {"X-Txn-Token": txn["txn_token"]}
+        assert client.post(url, extra_headers=headers).status_code == 204
+        resp = client.post(url, extra_headers=headers)
+        assert resp.status_code == 204, f"{resp.status_code}: {resp.text}"
+
     def test_abort_parent_after_subtxn_committed(self, client, namespace, table_orders):
         """Parent transaction can be aborted even after a subtransaction has been committed;
         the committed attempt's branch is never published."""

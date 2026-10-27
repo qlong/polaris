@@ -34,10 +34,10 @@ export SPARK_HOME="${SPARK_HOME:-${HOME}/spark-4.1.2-bin-hadoop3-connect}"
 # Iceberg runtime jar (fat jar, includes all Iceberg dependencies for Spark).
 # Use the Spark 4.1 runtime jar with the pinned Spark 4.1.2 distribution above.
 #
-# The default is the released 1.11.0 Spark 4.1 runtime from Maven Central.
+# The default is the released 1.12.0 Spark 4.1 runtime from Maven Central.
 # Download it with the curl command in README.md (no local Iceberg build needed).
 # ---------------------------------------------------------------------------
-export ICEBERG_JAR="${ICEBERG_JAR:-${HOME}/demo-jars/iceberg-spark-runtime-4.1_2.13-1.11.0.jar}"
+export ICEBERG_JAR="${ICEBERG_JAR:-${HOME}/demo-jars/iceberg-spark-runtime-4.1_2.13-1.12.0.jar}"
 
 # ---------------------------------------------------------------------------
 # Polaris Spark plugin jar (provides SparkCatalog facade + BEGIN/COMMIT/ROLLBACK)
@@ -49,7 +49,9 @@ export ICEBERG_JAR="${ICEBERG_JAR:-${HOME}/demo-jars/iceberg-spark-runtime-4.1_2
 # ---------------------------------------------------------------------------
 POLARIS_ENV_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 POLARIS_REPO_ROOT="$(cd "${POLARIS_ENV_SCRIPT_DIR}/../.." && pwd)"
-export POLARIS_PLUGIN_JAR="${POLARIS_PLUGIN_JAR:-${POLARIS_REPO_ROOT}/plugins/spark/v3.5/spark/build/2.13/libs/polaris-spark-3.5_2.13-1.4.0-SNAPSHOT-bundle.jar}"
+# Default: the newest plugin bundle built in this repo, whatever its version (a stale jar from an
+# older version can sit next to the current one).
+export POLARIS_PLUGIN_JAR="${POLARIS_PLUGIN_JAR:-$(ls -t "${POLARIS_REPO_ROOT}"/plugins/spark/v3.5/spark/build/2.13/libs/polaris-spark-3.5_2.13-*-bundle.jar 2>/dev/null | head -1)}"
 
 if [[ ! -f "${POLARIS_PLUGIN_JAR}" ]]; then
   echo "WARNING: Polaris Spark plugin jar not found at:" >&2

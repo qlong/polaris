@@ -35,7 +35,7 @@ so you will almost certainly need to override them.
 | Variable | What it is | Default in `spark-env.sh` |
 |---|---|---|
 | `SPARK_HOME` | The Spark 4.1.2 distribution (Scala 2.13) | `${HOME}/spark-4.1.2-bin-hadoop3-connect` |
-| `ICEBERG_JAR` | Iceberg Spark 4.1 runtime fat jar (released `1.11.0`) | `${HOME}/demo-jars/iceberg-spark-runtime-4.1_2.13-1.11.0.jar` |
+| `ICEBERG_JAR` | Iceberg Spark 4.1 runtime fat jar (released `1.12.0`) | `${HOME}/demo-jars/iceberg-spark-runtime-4.1_2.13-1.12.0.jar` |
 | `TRINO_CLI` | Trino CLI executable jar, built from the Trino fork (only for the Trino reader demos) | *(set this)* `/path/to/trino/client/trino-cli/target/trino-cli-483-SNAPSHOT-executable.jar` |
 | `POLARIS_PLUGIN_JAR` | Polaris Spark plugin bundle | **built from this repo** — resolved automatically |
 
@@ -50,13 +50,13 @@ export SPARK_HOME=/path/to/spark-4.1.2-bin-hadoop3-connect
 
 ### 2. Iceberg Spark runtime jar
 
-The released **Iceberg 1.11.0** Spark 4.1 runtime works and is on Maven Central, so
+The released **Iceberg 1.12.0** Spark 4.1 runtime works and is on Maven Central, so
 just download it — no Iceberg source build required:
 
 ```bash
 mkdir -p ~/demo-jars
-curl -L -o ~/demo-jars/iceberg-spark-runtime-4.1_2.13-1.11.0.jar \
-  https://repo1.maven.org/maven2/org/apache/iceberg/iceberg-spark-runtime-4.1_2.13/1.11.0/iceberg-spark-runtime-4.1_2.13-1.11.0.jar
+curl -L -o ~/demo-jars/iceberg-spark-runtime-4.1_2.13-1.12.0.jar \
+  https://repo1.maven.org/maven2/org/apache/iceberg/iceberg-spark-runtime-4.1_2.13/1.12.0/iceberg-spark-runtime-4.1_2.13-1.12.0.jar
 ```
 
 That `~/demo-jars/` path is exactly the `ICEBERG_JAR` default in `spark-env.sh`, so no

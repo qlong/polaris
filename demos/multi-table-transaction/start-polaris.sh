@@ -107,6 +107,10 @@ docker exec "${PG_CONTAINER}" psql -U "${PG_USER}" -d postgres \
   -c "DROP DATABASE IF EXISTS ${PG_DB};" > /dev/null
 docker exec "${PG_CONTAINER}" psql -U "${PG_USER}" -d postgres \
   -c "CREATE DATABASE ${PG_DB} OWNER ${PG_USER};" > /dev/null
+# Polaris uses unqualified table names; the schema is chosen by the datasource's currentSchema
+# (polaris-server.properties) and must exist before the server bootstraps.
+docker exec "${PG_CONTAINER}" psql -U "${PG_USER}" -d "${PG_DB}" \
+  -c "CREATE SCHEMA IF NOT EXISTS polaris_schema;" > /dev/null
 echo "✓ Database recreated."
 
 # ---------------------------------------------------------------------------
